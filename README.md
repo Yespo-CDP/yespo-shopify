@@ -438,7 +438,7 @@ After the merchant grants `read_products`, `read_publications`, `read_translatio
 
 4. **Bulk sending to Yespo**
 
-   * Variants are grouped and sent to Yespo in **chunks of 500** using [Products](https://docs.yespo.io/reference/createorupdateproducts) (`POST /v1/products`).
+   * Variants are grouped and sent to Yespo in **chunks of 500** using [Products](https://docs.yespo.io/reference/addproducts) (`POST /v1/products`).
    * Envelope is `{ languageCode, products }`. `languageCode` is the stored `Shop.defaultLanguageCode`; when it is empty — the Shopify primary locale, or `en` if Shopify does not return it. If the locales cannot be read, products are sent without translations. The language is stored after the first request Yespo accepts, so a later change of the Shopify primary locale does not change it. It is reset when the Yespo account is disconnected or the app is uninstalled. Do **not** send `siteId` or `languageChanged` (the site is resolved from the API key).
    * HTTP `207` partial success is treated as OK; items with `status: "rejected"` increment `failedCount` (e.g. `INVALID_URL` when `imageUrl` is empty).
 
@@ -458,7 +458,7 @@ A Shopify error on any page of products or variants (GraphQL `errors`, a partial
 
 ---
 
-#### Field Mapping [Shopify Product / ProductVariant](https://shopify.dev/docs/api/admin-graphql/latest/queries/products) →  [Yespo Product](https://docs.yespo.io/reference/createorupdateproducts):
+#### Field Mapping [Shopify Product / ProductVariant](https://shopify.dev/docs/api/admin-graphql/latest/queries/products) →  [Yespo Product](https://docs.yespo.io/reference/addproducts):
 - `variant.id` (numeric) → `productId`
 - `product.id` (numeric) → `itemGroupId`
 - `variant.updatedAt` (webhook: `variant.updated_at`) is converted to RFC3339 UTC (`…Z`) before sending as `updatedDate`. Shopify REST offsets like `-04:00` are rejected by Yespo (`INVALID_SOURCE_UPDATED_AT`).
@@ -551,7 +551,7 @@ The webhook route only enqueues a BullMQ job (`product-webhooks`) and returns `2
 
 #### Yespo API methods:
 
-- [POST /v1/products](https://docs.yespo.io/reference/createorupdateproducts) – creates or updates products.
+- [POST /v1/products](https://docs.yespo.io/reference/addproducts) – creates or updates products.
 - [DELETE /v1/products](https://docs.yespo.io/reference/deleteproducts) – removes products.
 
 ### Market Sync (Shopify → Yespo)
@@ -607,7 +607,7 @@ When sync is enabled:
 
 4. **Mapping & bulk sending to Yespo**
 
-   * Staged rows are read in pages of **1,000** (`STAGING_PAGE_SIZE`), so a batch is never loaded into memory at once. They are mapped to market product items (`price`, `currency`, `isInStock`, `oldPrice`, `urls`), unchanged items are skipped via a content-hash comparison, and the rest are grouped by `marketId` (country code) and sent in **chunks of 500** (`API_CHUNK_SIZE`) using [Markets](https://docs.yespo.io/reference/setmarkets) (`POST /v1/markets`). Items are buffered per country across pages, so each market gets the same request bodies as with a single read (the order of requests across markets may differ). Envelope is `{ markets }` — do **not** send `siteId` (the site is resolved from the API key).
+   * Staged rows are read in pages of **1,000** (`STAGING_PAGE_SIZE`), so a batch is never loaded into memory at once. They are mapped to market product items (`price`, `currency`, `isInStock`, `oldPrice`, `urls`), unchanged items are skipped via a content-hash comparison, and the rest are grouped by `marketId` (country code) and sent in **chunks of 500** (`API_CHUNK_SIZE`) using [Markets](https://docs.yespo.io/reference/addmarkets) (`POST /v1/markets`). Items are buffered per country across pages, so each market gets the same request bodies as with a single read (the order of requests across markets may differ). Envelope is `{ markets }` — do **not** send `siteId` (the site is resolved from the API key).
    * After a country's bulk succeeds, `MarketSync` rows for that country whose variant was not in the staging set are marked `isInStock: 0` and the accepted local rows are deleted, except rows created after that bulk started (a product webhook may add a variant the bulk does not have yet). This is how a product removed from the catalog leaves that market's recommendations. A failed bulk does not run this pass.
    * After each batch the per-country log is updated and the batch's staged rows are removed from `TmpMarketSync`, also when the batch fails. Rows left by a crashed or killed worker are deleted by the daily DB cleaner (see below).
 
@@ -621,7 +621,7 @@ If the market configuration cannot be read from Shopify (GraphQL `errors`), the 
 
 ---
 
-#### Field Mapping [Shopify Product / ProductVariant](https://shopify.dev/docs/api/admin-graphql/latest/queries/products) →  [Yespo Market Product](https://docs.yespo.io/reference/setmarkets):
+#### Field Mapping [Shopify Product / ProductVariant](https://shopify.dev/docs/api/admin-graphql/latest/queries/products) →  [Yespo Market Product](https://docs.yespo.io/reference/addmarkets):
 - `variant.id` (numeric) → `productId`
 - `variant.updatedAt` → `updatedDate` (RFC3339 UTC)
 - country code → `marketId` (normalized to lowercase at the API boundary)
@@ -699,7 +699,7 @@ After a `products/create` or `products/update` webhook is processed (when market
 
 #### Yespo API methods:
 
-- [POST /v1/markets](https://docs.yespo.io/reference/setmarkets) – sets market-specific prices, stock and URLs.
+- [POST /v1/markets](https://docs.yespo.io/reference/addmarkets) – sets market-specific prices, stock and URLs.
 
 ### Web Tracking
 **Purpose:** Allows you to track events within your site.
