@@ -1,6 +1,15 @@
 import type { PrismaClient } from "@prisma/client";
 
-import type { Shop, ShopCreate, ShopUpdate } from "~/@types/shop";
+import type {
+  Shop,
+  ShopCreate,
+  ShopUpdate,
+  ShopWithMarketSyncLogs,
+} from "~/@types/shop";
+import {
+  revealShopApiKey,
+  sealShopApiKeyWrite,
+} from "~/services/api-key-crypto.server";
 import type IShopRepository from "./shopRepository.server";
 
 /**
@@ -24,9 +33,10 @@ export default class ShopRepositoryImpl implements IShopRepository {
    * @returns {Promise<Shop | null>} A promise that resolves to the Shop object if found, or null otherwise.
    */
   async getShop(shopUrl: string): Promise<Shop | null> {
-    return this.database.shop.findFirst({
+    const shop = await this.database.shop.findFirst({
       where: { shopUrl },
     });
+    return shop ? revealShopApiKey(shop) : null;
   }
 
   /**
@@ -36,9 +46,10 @@ export default class ShopRepositoryImpl implements IShopRepository {
    * @returns {Promise<Shop | null>} A promise that resolves to the Shop object if found, or null otherwise.
    */
   async getShopByDomain(domain: string): Promise<Shop | null> {
-    return this.database.shop.findFirst({
+    const shop = await this.database.shop.findFirst({
       where: { domain },
     });
+    return shop ? revealShopApiKey(shop) : null;
   }
 
   /**
@@ -48,9 +59,10 @@ export default class ShopRepositoryImpl implements IShopRepository {
    * @returns {Promise<Shop>} A promise that resolves to the newly created Shop object.
    */
   async createShop(data: ShopCreate): Promise<Shop> {
-    return this.database.shop.create({
-      data,
+    const shop = await this.database.shop.create({
+      data: sealShopApiKeyWrite(data),
     });
+    return revealShopApiKey(shop);
   }
 
   /**
@@ -74,9 +86,61 @@ export default class ShopRepositoryImpl implements IShopRepository {
       throw new Error("Shop not found");
     }
 
-    return this.database.shop.update({
+    const updated = await this.database.shop.update({
       where: { id: shop.id },
-      data,
+      data: sealShopApiKeyWrite(data),
+    });
+    return revealShopApiKey(updated);
+  }
+
+  /**
+   * Claims a one-time product-sync rollout for a shop.
+   * The conditional update is the lock: a second caller sees count 0.
+   *
+   * @param {string} shopUrl - The unique URL identifier of the shop.
+   * @param {boolean} isMarketSyncEnabled - Whether this shop has markets to sync.
+   * @returns {Promise<boolean>} True when this call won the claim.
+   */
+  async claimProductSyncRollout(
+    shopUrl: string,
+    isMarketSyncEnabled: boolean,
+  ): Promise<boolean> {
+    const result = await this.database.shop.updateMany({
+      where: {
+        shopUrl,
+        productSyncAutoEnable: true,
+        apiKey: { not: null },
+      },
+      data: {
+        isProductVariantSyncEnabled: true,
+        isMarketSyncEnabled,
+        productSyncAutoEnable: false,
+        productSyncNoticePending: true,
+      },
+    });
+
+    return result.count === 1;
+  }
+
+  /**
+   * Restores a shop to the pre-rollout state after a failed enable.
+   *
+   * @param {string} shopUrl - The unique URL identifier of the shop.
+   * @param {boolean} isMarketSyncEnabled - Market sync flag to put back.
+   * @returns {Promise<void>}
+   */
+  async releaseProductSyncRollout(
+    shopUrl: string,
+    isMarketSyncEnabled: boolean,
+  ): Promise<void> {
+    await this.database.shop.updateMany({
+      where: { shopUrl },
+      data: {
+        isProductVariantSyncEnabled: false,
+        isMarketSyncEnabled,
+        productSyncAutoEnable: true,
+        productSyncNoticePending: false,
+      },
     });
   }
 
@@ -87,8 +151,45 @@ export default class ShopRepositoryImpl implements IShopRepository {
    * @returns {Promise<Shop>} A promise that resolves to the deleted Shop object.
    */
   async deleteShop(shopUrl: string): Promise<Shop> {
-    return this.database.shop.delete({
+    const shop = await this.database.shop.delete({
       where: { shopUrl },
+    });
+    return revealShopApiKey(shop);
+  }
+
+  async getShopsForMarketSync(): Promise<ShopWithMarketSyncLogs[]> {
+    const shops = await this.database.shop.findMany({
+      where: {
+        active: true,
+        isMarketSyncEnabled: true,
+        apiKey: { not: null },
+      },
+      include: {
+        marketSyncLogs: {
+          select: { status: true, updatedAt: true },
+        },
+      },
+    });
+    return shops.flatMap((shop) => {
+      try {
+        return [revealShopApiKey(shop)];
+      } catch (error) {
+        console.error(
+          `Market sync: skipping ${shop.shopUrl}: ${(error as Error).message}`,
+        );
+        return [];
+      }
+    });
+  }
+
+  async getAllShops(): Promise<{ shopUrl: string }[]> {
+    return this.database.shop.findMany({ select: { shopUrl: true } });
+  }
+
+  async getShopUrlsWithoutPublicApiKey(): Promise<{ shopUrl: string }[]> {
+    return this.database.shop.findMany({
+      where: { active: true, publicApiKey: null },
+      select: { shopUrl: true },
     });
   }
 }

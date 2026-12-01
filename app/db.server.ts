@@ -1,6 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 
 declare global {
+  // eslint-disable-next-line no-var -- `declare global` requires `var`
   var prisma: PrismaClient;
 }
 
@@ -11,5 +12,4 @@ if (process.env.NODE_ENV !== "production") {
 }
 
 const prisma: PrismaClient = global.prisma || new PrismaClient();
-
 export default prisma;

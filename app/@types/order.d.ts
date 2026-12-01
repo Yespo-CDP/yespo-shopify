@@ -10,6 +10,7 @@ export interface Order {
   shipping?: number;
   discount?: number;
   currency: string;
+  marketId?: string;
   date: string;
   status:
     | "INITIALIZED"
@@ -23,6 +24,8 @@ export interface Order {
     name: string;
     quantity: number;
     cost: number;
+    url?: string;
+    imageUrl?: string;
   }[];
 }
 
@@ -38,36 +41,27 @@ export type OrderDisplayFulfillmentStatus =
   | "SCHEDULED"
   | "UNFULFILLED";
 
+export interface MoneyV2 {
+  amount: string;
+  currencyCode: string;
+}
+
+export interface MoneyBag {
+  shopMoney?: MoneyV2;
+  presentmentMoney?: MoneyV2;
+}
+
 export interface OrderData {
   id: string;
   email?: string | null;
   phone?: string | null;
   currencyCode: string;
+  presentmentCurrencyCode?: string;
   displayFulfillmentStatus: OrderDisplayFulfillmentStatus;
-  totalPriceSet?: {
-    shopMoney: {
-      amount: string;
-      currencyCode: string;
-    };
-  };
-  totalTaxSet?: {
-    shopMoney: {
-      amount: string;
-      currencyCode: string;
-    };
-  };
-  totalShippingPriceSet?: {
-    shopMoney: {
-      amount: string;
-      currencyCode: string;
-    };
-  };
-  totalDiscountsSet?: {
-    shopMoney: {
-      amount: string;
-      currencyCode: string;
-    };
-  };
+  totalPriceSet?: MoneyBag;
+  totalTaxSet?: MoneyBag;
+  totalShippingPriceSet?: MoneyBag;
+  totalDiscountsSet?: MoneyBag;
   shippingAddress?: {
     id: string;
     firstName?: string;
@@ -80,6 +74,9 @@ export interface OrderData {
     zip?: string;
     phone?: string;
     provinceCode?: string;
+    countryCodeV2?: string;
+  };
+  billingAddress?: {
     countryCodeV2?: string;
   };
   customer?: {
@@ -110,17 +107,26 @@ export interface OrderData {
       id: string;
       name: string;
       quantity: number;
-      originalTotalSet?: {
-        shopMoney: {
-          amount: string;
-          currencyCode: string;
-        };
-      };
+      originalUnitPriceSet?: MoneyBag;
+      variant?: {
+        id: string;
+        image?: { url?: string | null } | null;
+        product?: {
+          handle?: string | null;
+          onlineStoreUrl?: string | null;
+          featuredImage?: { url?: string | null } | null;
+        } | null;
+      } | null;
     }[];
+    pageInfo?: {
+      endCursor?: string | null;
+      hasNextPage: boolean;
+    };
   };
   createdAt: string;
   updatedAt: string;
   cancelledAt?: string | null;
+  processedAt?: string | null;
 }
 
 export interface OrdersResponse {
@@ -141,6 +147,11 @@ export interface OrdersCreateResponse {
   id?: number;
 }
 
+/** Payload of the orders/delete webhook. */
+export interface OrderDeletePayload {
+  id: number;
+}
+
 export interface OrderCreatePayload {
   id: number;
   admin_graphql_api_id: string;
@@ -151,6 +162,8 @@ export interface OrderCreatePayload {
   confirmed: boolean;
   contact_email: string;
   created_at: string;
+  processed_at: string | null;
+  cart_token?: string | null;
   currency: string;
   current_shipping_price_set?: {
     shop_money: {
@@ -380,6 +393,7 @@ export interface OrderCreatePayload {
     };
     product_exists: boolean;
     product_id: number;
+    variant_id: number | null;
     properties: any[];
     quantity: number;
     requires_shipping: boolean;

@@ -1,4 +1,9 @@
-import type { Shop, ShopUpdate, ShopCreate } from "~/@types/shop";
+import type {
+  Shop,
+  ShopUpdate,
+  ShopCreate,
+  ShopWithMarketSyncLogs,
+} from "~/@types/shop";
 
 /**
  * Interface defining methods for managing shops in the db.
@@ -36,4 +41,48 @@ export default interface ShopRepository {
    * @returns {Promise<Shop>} A promise that resolves to the updated Shop object.
    */
   updateShop(shopUrl: string, data: ShopUpdate): Promise<Shop>;
+
+  /**
+   * Claims a one-time product-sync rollout for a shop.
+   * Succeeds only while `productSyncAutoEnable` is still true and an API key exists.
+   *
+   * @param {string} shopUrl - The unique URL identifier of the shop.
+   * @param {boolean} isMarketSyncEnabled - Whether this shop has markets to sync.
+   * @returns {Promise<boolean>} True when this call won the claim.
+   */
+  claimProductSyncRollout(
+    shopUrl: string,
+    isMarketSyncEnabled: boolean,
+  ): Promise<boolean>;
+
+  /**
+   * Restores a shop to the pre-rollout state after a failed enable.
+   *
+   * @param {string} shopUrl - The unique URL identifier of the shop.
+   * @param {boolean} isMarketSyncEnabled - Market sync flag to put back.
+   * @returns {Promise<void>}
+   */
+  releaseProductSyncRollout(
+    shopUrl: string,
+    isMarketSyncEnabled: boolean,
+  ): Promise<void>;
+
+  /**
+   * Returns active shops eligible for market sync cron, each with the minimal
+   * MarketSyncLog fields (status + updatedAt) needed to tell which shops are due
+   * and pick first the shops with a country synced longest ago.
+   */
+  getShopsForMarketSync(): Promise<ShopWithMarketSyncLogs[]>;
+
+  /**
+   * Returns the URL of every shop in the database. Used by the one-time offline
+   * token migration to enqueue a job per shop.
+   */
+  getAllShops(): Promise<{ shopUrl: string }[]>;
+
+  /**
+   * Returns the URL of every active shop without a key for signing event data.
+   * Used by the seeding script to enqueue a job per shop.
+   */
+  getShopUrlsWithoutPublicApiKey(): Promise<{ shopUrl: string }[]>;
 }

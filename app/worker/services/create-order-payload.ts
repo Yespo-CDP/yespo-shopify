@@ -4,6 +4,9 @@ import type {
   OrderDisplayFulfillmentStatus,
 } from "~/@types/order";
 import { convertDateToUTC } from "~/utils/convert-date-to-utc";
+import { buildOrderItemLink } from "~/services/build-order-item-link";
+import { orderMarketIdCandidate } from "~/services/resolve-order-market-id";
+import { presentmentMoneyAmount } from "~/services/presentment-money";
 
 /**
  * Convert Shopify Order data to Yespo order data.
@@ -23,29 +26,36 @@ import { convertDateToUTC } from "~/utils/convert-date-to-utc";
  * - `order.customer.lastName` → `lastName`
  * - `order.customer.defaultEmailAddress.emailAddress` → `email`
  * - `order.customer.defaultPhoneNumber.phoneNumber` → `phone`
- * - `order.totalPriceSet.shopMoney.amount` → `totalCost`
- * - `order.totalDiscountsSet.shopMoney.amount` → `discount`
- * - `order.totalShippingPriceSet.shopMoney.amount` → `shipping`
- * - `order.totalTaxSet.shopMoney.amount` → `taxes`
- * - `order.currencyCode` → `currency`
+ * - `order.totalPriceSet.presentmentMoney.amount` → `totalCost`
+ * - `order.totalDiscountsSet.presentmentMoney.amount` → `discount`
+ * - `order.totalShippingPriceSet.presentmentMoney.amount` → `shipping`
+ * - `order.totalTaxSet.presentmentMoney.amount` → `taxes`
+ * - `order.presentmentCurrencyCode` → `currency`
+ * - shipping, else billing, else customer country → `marketId`
  * - `order.createdAt` (converted to UTC) → `date`
  * - `order.displayFulfillmentStatus` (+ cancelledAt check) → `status`
  * - `order.shippingAddress` (formatted string) → `deliveryAddress`
  * - `order.lineItems.nodes[]`:
- *    - `lineItem.id` → `externalItemId`
+ *    - `lineItem.variant.id` → `externalItemId`
  *    - `lineItem.name` → `name`
  *    - `lineItem.quantity` → `quantity`
- *    - `lineItem.originalTotalSet.shopMoney.amount` → `cost`
+ *    - `lineItem.originalUnitPriceSet.presentmentMoney.amount` → `cost`
+ *    - variant storefront URL (`?variant=<id>`) → `url`
+ *    - variant image, else product featured image → `imageUrl`
  *
  * @param {OrderData} order - Shopify order data.
- * @returns {Promise<Order>} A promise that resolves when the order payload is created successfully.
+ * @param {string} shopDomain - Storefront domain used when `onlineStoreUrl` is absent.
+ * @returns {Order} Yespo order payload.
  *
  * @example
  * const orderPayload = await createOrderPayload(order);
  * console.log(orderPayload);
  */
 
-export const createOrderPayload = (order: OrderData): Order => {
+export const createOrderPayload = (
+  order: OrderData,
+  shopDomain = "",
+): Order => {
   const customerFirstName = order?.customer?.firstName ?? "";
   const customerLastName = order?.customer?.lastName ?? "";
   const customerEmail = order?.customer?.defaultEmailAddress?.emailAddress;
@@ -89,6 +99,12 @@ export const createOrderPayload = (order: OrderData): Order => {
     }
   };
 
+  const marketId = orderMarketIdCandidate({
+    shippingCountryCode: order.shippingAddress?.countryCodeV2,
+    billingCountryCode: order.billingAddress?.countryCodeV2,
+    customerCountryCode: order.customer?.defaultAddress?.countryCodeV2,
+  });
+
   const orderPayload: Order = {
     externalCustomerId,
     externalOrderId,
@@ -96,22 +112,34 @@ export const createOrderPayload = (order: OrderData): Order => {
     lastName: customerLastName,
     email: customerEmail,
     phone: customerPhone,
-    totalCost: parseFloat(order?.totalPriceSet?.shopMoney?.amount ?? "0"),
-    discount: parseFloat(order?.totalDiscountsSet?.shopMoney?.amount ?? "0"),
-    shipping: parseFloat(
-      order?.totalShippingPriceSet?.shopMoney?.amount ?? "0",
-    ),
-    taxes: parseFloat(order?.totalTaxSet?.shopMoney?.amount ?? "0"),
-    currency: order.currencyCode,
-    date: convertDateToUTC(order.createdAt),
+    totalCost: presentmentMoneyAmount(order?.totalPriceSet),
+    discount: presentmentMoneyAmount(order?.totalDiscountsSet),
+    shipping: presentmentMoneyAmount(order?.totalShippingPriceSet),
+    taxes: presentmentMoneyAmount(order?.totalTaxSet),
+    currency: order.presentmentCurrencyCode || order.currencyCode,
+    ...(marketId ? { marketId } : {}),
+    date: convertDateToUTC(order.processedAt || order.createdAt),
     status: statusMap(order.displayFulfillmentStatus),
     deliveryAddress: formatAddress(order?.shippingAddress),
-    items: order?.lineItems?.nodes?.map((lineItem) => ({
-      externalItemId: lineItem.id?.split("/").pop() ?? "",
-      name: lineItem.name,
-      quantity: lineItem.quantity,
-      cost: parseFloat(lineItem?.originalTotalSet?.shopMoney?.amount ?? "0"),
-    })),
+    items: order?.lineItems?.nodes?.map((lineItem) => {
+      const variantId = lineItem.variant?.id?.split("/").pop() || undefined;
+      const link = buildOrderItemLink({
+        shopDomain,
+        handle: lineItem.variant?.product?.handle,
+        onlineStoreUrl: lineItem.variant?.product?.onlineStoreUrl,
+        variantImageUrl: lineItem.variant?.image?.url,
+        featuredImageUrl: lineItem.variant?.product?.featuredImage?.url,
+        variantId,
+      });
+      return {
+        externalItemId: variantId || (lineItem.id?.split("/").pop() ?? ""),
+        name: lineItem.name,
+        quantity: lineItem.quantity,
+        cost: presentmentMoneyAmount(lineItem?.originalUnitPriceSet),
+        ...(link?.url ? { url: link.url } : {}),
+        ...(link?.imageUrl ? { imageUrl: link.imageUrl } : {}),
+      };
+    }),
   };
 
   return orderPayload;

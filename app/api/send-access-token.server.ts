@@ -30,12 +30,14 @@ export const sendAccessToken = async ({
   apiKey,
   domain,
   accessToken,
-  orgId
+  orgId,
+  logDomain,
 }: {
   apiKey: string;
   domain: string;
   accessToken: string;
   orgId?: number | null;
+  logDomain?: string;
 }): Promise<void> => {
   const url = `${process.env.API_URL}/shopify/token`;
   const authHeader = getAuthHeader(apiKey);
@@ -49,15 +51,14 @@ export const sendAccessToken = async ({
     body: JSON.stringify(requestBody),
   };
   try {
-   const res = await fetchWithErrorHandling(url, options);
-    console.log('SEND access token', res)
+    await fetchWithErrorHandling(url, options);
   } catch (error: any) {
     console.error("Error sending access token:", error);
     await sendLogEvent({
       orgId,
       errorMessage: `Access token not sent: ${error.message}`,
       data: {
-        domain,
+        domain: logDomain || domain,
         requestBody,
         responseBody: error,
         statusCode: error?.status ?? 500

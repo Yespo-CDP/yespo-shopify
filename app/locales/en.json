@@ -3,11 +3,6 @@
     "title": "Welcome To The Yespo App",
     "description": "We’re glad to have you here! Yespo was created to provide ecommerce stores with a complete toolset for marketing automation. If you have any questions about using our app, our support <supportLink>article</supportLink> covers everything you need. If you still need help, don’t hesitate to email us. Welcome aboard!"
   },
-  "UnsupportedMarketsSection": {
-    "title": "Attention!",
-    "description": "The app supports only one active market.",
-    "button": "Go to settings"
-  },
   "AccountConnectionSection": {
     "title": "Account connection",
     "helpText": "If you need help",
@@ -75,7 +70,13 @@
   },
   "DataSyncSection": {
     "title": "Data Sync",
-    "description": "Data sync allows syncing customers and orders from Shopify with Yespo.",
+    "customersAndOrdersTitle": "Customers and Orders sync",
+    "productSyncTitle": "Product and Markets Sync",
+    "rolloutNotice": {
+      "heading": "Historical data synchronization",
+      "description": "Historical data synchronization has started for your store."
+    },
+    "description": "Data sync allows syncing customers, orders, products, and markets from Shopify with Yespo. Enable each sync independently.",
     "enable": "Enable",
     "disable": "Disable",
 
@@ -87,6 +88,15 @@
       "title": "Historical data sync",
       "orders": "Orders",
       "customers": "Customers",
+      "products": "Products",
+      "productVariants": "Variants",
+      "variantsExplanation": "Products are synced by variants. Each Shopify variant is sent to Yespo as a separate product.",
+      "shopifyProducts_one": "Shopify product: {{count}}",
+      "shopifyProducts_other": "Shopify products: {{count}}",
+      "syncedAsVariants_one": "These products were synced to Yespo as {{count}} variant.",
+      "syncedAsVariants_other": "These products were synced to Yespo as {{count}} variants.",
+      "marketsExplanation": "Market synchronization by country.",
+      "productsByCountry": "Variants ({{countryCode}})",
       "syncedCount": "Synchronized",
       "skippedCount": "Skipped",
       "failedCount": "Failed",
@@ -100,7 +110,14 @@
     },
     "errors": {
       "notEnabled": "Data sync not enabled",
-      "notDisabled": "Data sync not disabled"
+      "notDisabled": "Data sync not disabled",
+      "productSyncNotEnabled": "Product sync not enabled",
+      "productSyncNotDisabled": "Product sync not disabled"
+    },
+    "marketSync": {
+      "trigger": "Run market sync",
+      "success": "Market sync enqueued for {{count}} shop(s).",
+      "error": "Failed to trigger market sync"
     },
     "statusBadge": {
       "error": "Error",

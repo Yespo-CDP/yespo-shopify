@@ -29,8 +29,17 @@ database.sqlite
 .shopify/*
 .shopify.lock
 
-shopify.app.*
-shopify.app.yespo-staging.toml
+shopify.app.*-dev.toml
 
 /docs/typedoc-md
 
+/output
+/debug
+
+/.vscode/
+/.claude
+
+/tasks
+
+.DS_Store
+/docs/typedoc-html

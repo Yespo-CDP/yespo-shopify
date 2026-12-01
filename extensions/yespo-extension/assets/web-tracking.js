@@ -2,7 +2,6 @@ class EventTracker {
   constructor(document, scriptTagName = 'script') {
     this.document = document;
     this.scriptTagName = scriptTagName;
-    this.cookie = document.cookie;
 
     window.eS = window.eS || function () {
       (window.eS.q = window.eS.q || []).push(arguments);
@@ -22,7 +21,7 @@ class EventTracker {
   }
 
   getCookieValue(name) {
-    const match = this.cookie.match(new RegExp(`(^| )${name}=([^;]+)`));
+    const match = this.document.cookie.match(new RegExp(`(^| )${name}=([^;]+)`));
     return match ? match[2] : "";
   }
 
@@ -54,11 +53,27 @@ class EventTracker {
     return decoded;
   }
 
+  sendTrackedEvent(eventName, payload) {
+    const body = payload ? { ...payload } : {};
+    if (this.data?.marketId) {
+      body.GeneralInfo = {
+        ...(body.GeneralInfo || {}),
+        marketId: this.data.marketId,
+      };
+    }
+
+    if (Object.keys(body).length === 0) {
+      window.eS('sendEvent', eventName);
+      return;
+    }
+
+    window.eS('sendEvent', eventName, body);
+  }
+
   sendPage404Event() {
     try {
-      //console.log('this.data', this.data)
       if (this.data.pageTemplate === '404') {
-        window.eS('sendEvent', 'NotFound');
+        this.sendTrackedEvent('NotFound');
       }
     } catch (e) {
       console.error('Failed send 404 page event')
@@ -68,7 +83,7 @@ class EventTracker {
   sendCartStatusPageEvent() {
     try {
       if (this.data.pageTemplate === 'cart') {
-        window.eS('sendEvent', 'StatusCartPage');
+        this.sendTrackedEvent('StatusCartPage');
       }
     } catch (e) {
       console.error('Failed send status cart page event')
@@ -78,7 +93,7 @@ class EventTracker {
   sendMainPageEvent() {
     try {
       if (this.data.pageTemplate === 'index') {
-        window.eS('sendEvent', 'MainPage');
+        this.sendTrackedEvent('MainPage');
       }
     } catch (e) {
       console.error('Failed send main page event')
@@ -93,7 +108,7 @@ class EventTracker {
         if (this.lastProductPageKey === productKey) return;
 
         this.lastProductPageKey = productKey;
-        window.eS('sendEvent', 'ProductPage', {
+        this.sendTrackedEvent('ProductPage', {
           ProductPage: {
             productKey,
             price: (productVariant.price / 100).toFixed(2),
@@ -114,7 +129,7 @@ class EventTracker {
         const searchParams = new URLSearchParams(window.location.search);
         const typeName = searchParams.get('q');
 
-        window.eS('sendEvent', 'CategoryPage', {
+        this.sendTrackedEvent('CategoryPage', {
           CategoryPage: {
             categoryKey: typeName,
           }
@@ -138,10 +153,8 @@ class EventTracker {
           }
         }
 
-        //console.log('categoryKey',categoryKey)
-
         if (categoryKey) {
-          window.eS('sendEvent', 'CategoryPage', {
+          this.sendTrackedEvent('CategoryPage', {
             CategoryPage: {
               categoryKey: categoryKey,
             }
@@ -246,7 +259,7 @@ class EventTracker {
           customerData.user_phone = customer.phone;
         }
 
-        window.eS('sendEvent', 'CustomerData', {
+        this.sendTrackedEvent('CustomerData', {
           CustomerData: customerData
         });
       }
@@ -261,27 +274,36 @@ class EventTracker {
     }
 
     try {
-      const res = await fetch(`${data.host}/public/event-data`, {
+      await fetch(`${data.host}/public/event-data`, {
         method: 'POST',
         body: JSON.stringify({
           shop: data.domain,
           sc: data.sc,
           cartToken: data.token,
-          customer: data.customer
+          customer: data.customer,
+          marketId: data.marketId || null,
+          // Made in yespo-script.liquid; null until the shop has a key
+          signedData: this.data.signedData || null,
+          signature: this.data.signature || null
         }),
         keepalive: true
       });
-      //console.log('✅ Tracking sent:', res);
     } catch (error) {
       console.error('❌ Tracking failed:', error);
     }
   }
 
   async sendCartData() {
-    const sc = this.getCookieValue('sc');
     const cartTokenRaw = await this.getCartToken();
     const token = cartTokenRaw ? cartTokenRaw.split('?')[0] : null;
     const customer = this.data.customer;
+
+    // On the first visit the Yespo script may set the sc cookie after this script runs
+    let sc = this.getCookieValue('sc');
+    for (let i = 0; !sc && i < 25; i++) {
+      await this.delay(200);
+      sc = this.getCookieValue('sc');
+    }
 
    await this.sendTrackingData({
      host: this.data.host,
@@ -289,6 +311,7 @@ class EventTracker {
      sc,
      token,
      customer,
+     marketId: this.data.marketId,
    })
   }
 
@@ -300,10 +323,10 @@ class EventTracker {
     const originalFetch = window.fetch;
     const self = this;
 
-    const sc = this.getCookieValue('sc');
     const customer = this.data.customer;
     const host = this.data.host;
     const domain = this.data.domain;
+    const marketId = this.data.marketId;
 
     window.fetch = async function (...args) {
       const [url, options] = args;
@@ -326,9 +349,10 @@ class EventTracker {
           await self.sendTrackingData({
             host,
             domain,
-            sc,
+            sc: self.getCookieValue('sc'),
             token: cartToken,
-            customer
+            customer,
+            marketId
           });
 
           return response;
@@ -345,7 +369,6 @@ class EventTracker {
 
 
   async run() {
-    //console.log('Web tracking run')
     if (!this.data) return;
 
     await this.interceptCartCreateFetch()
@@ -365,7 +388,6 @@ class EventTracker {
 
 // 👇 Execute the tracker
 (async () => {
-  //console.log("EVENT SCRIPT STARTED");
   const tracker = new EventTracker(document);
   await tracker.run();
 })();

@@ -3,11 +3,6 @@
       "title": "Bienvenido a la aplicación Yespo",
       "description": "¡Nos alegra tenerte aquí! Yespo fue creado para ofrecer a las tiendas de comercio electrónico un conjunto completo de herramientas de automatización de marketing. Si tienes alguna pregunta sobre el uso de nuestra aplicación, nuestro <supportLink>artículo</supportLink> de soporte cubre todo lo que necesitas. Si aún necesitas ayuda, no dudes en escribirnos por correo electrónico. ¡Bienvenido!"
     },
-    "UnsupportedMarketsSection": {
-      "title": "¡Atención!",
-      "description": "La aplicación solo admite un mercado activo.",
-      "button": "Ir a configuración"
-    },
     "AccountConnectionSection": {
       "title": "Conexión de la cuenta",
       "helpText": "Si necesitas ayuda",
@@ -75,7 +70,13 @@
     },
     "DataSyncSection": {
       "title": "Sincronización de datos",
-      "description": "La sincronización de datos permite sincronizar clientes y pedidos de Shopify con Yespo.",
+      "customersAndOrdersTitle": "Sincronización de clientes y pedidos",
+      "productSyncTitle": "Sincronización de productos y mercados",
+      "rolloutNotice": {
+        "heading": "Sincronización de datos históricos",
+        "description": "La sincronización de datos históricos de tu tienda ha comenzado."
+      },
+      "description": "La sincronización de datos permite sincronizar clientes, pedidos, productos y mercados de Shopify con Yespo. Active cada sincronización de forma independiente.",
       "enable": "Habilitar",
       "disable": "Deshabilitar",
       "status": {
@@ -86,6 +87,15 @@
         "title": "Sincronización de datos históricos",
         "orders": "Pedidos",
         "customers": "Clientes",
+        "products": "Productos",
+        "productVariants": "Variantes",
+        "variantsExplanation": "Los productos se sincronizan por variantes. Cada variante de Shopify se envía a Yespo como un producto independiente.",
+        "shopifyProducts_one": "Producto de Shopify: {{count}}",
+        "shopifyProducts_other": "Productos de Shopify: {{count}}",
+        "syncedAsVariants_one": "Estos productos se sincronizaron con Yespo como {{count}} variante.",
+        "syncedAsVariants_other": "Estos productos se sincronizaron con Yespo como {{count}} variantes.",
+        "marketsExplanation": "Sincronización de mercados por país.",
+        "productsByCountry": "Variantes ({{countryCode}})",
         "syncedCount": "Sincronizados",
         "skippedCount": "Omitidos",
         "failedCount": "Fallidos",
@@ -99,7 +109,9 @@
       },
       "errors": {
         "notEnabled": "La sincronización de datos no está habilitada",
-        "notDisabled": "La sincronización de datos no está deshabilitada"
+        "notDisabled": "La sincronización de datos no está deshabilitada",
+        "productSyncNotEnabled": "La sincronización de productos no está habilitada",
+        "productSyncNotDisabled": "La sincronización de productos no está deshabilitada"
       },
       "statusBadge": {
         "error": "Error",

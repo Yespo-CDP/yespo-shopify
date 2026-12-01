@@ -3,6 +3,7 @@ import { shopRepository } from "~/repositories/repositories.server";
 import deleteMetafields from "~/shopify/mutations/delete-metafields.server";
 import {sendLogEvent} from "~/api/send-log-event";
 import {EVENT_MESSAGES} from "~/config/constants";
+import afterAuth from "~/services/afterAuth.server";
 
 /**
  * Connects an account by verifying the API key, updating the shop record,
@@ -25,6 +26,8 @@ const GENERAL_SCRIPT_HANDLE =
   process.env.GENERAL_SCRIPT_HANDLE ?? "yespo-script";
 const WEB_PUSH_SCRIPT_HANDLE =
   process.env.WEB_PUSH_SCRIPT_HANDLE ?? "yespo-web-push-script";
+const WEB_PUSH_MULTI_DOMAIN_HANDLE =
+  process.env.WEB_PUSH_MULTI_DOMAIN_HANDLE ?? "yespo-web-push-multi-domain";
 const HOST_URL =
   process.env.HOST_URL ?? "yespo-app-host";
 
@@ -39,14 +42,25 @@ export const connectAccountService = async ({
   admin: any;
   orgId?: number | null;
 }) => {
-  const accountInfo = await getAccountInfo({ apiKey, domain: session.shop });
+  let shop = await shopRepository.getShop(session.shop);
+  if (!shop) {
+    await afterAuth({ session, admin });
+    shop = await shopRepository.getShop(session.shop);
+  }
+  const logDomain = shop?.domain || session.shop;
+  const accountInfo = await getAccountInfo({ apiKey, domain: logDomain });
   await shopRepository.updateShop(session.shop, { apiKey, orgId: accountInfo.orgId });
-  const shop = await shopRepository.getShop(session.shop);
+  shop = await shopRepository.getShop(session.shop);
   if (shop?.shopId) {
     await deleteMetafields({
       admin,
       ownerId: shop?.shopId,
-      keys: [GENERAL_SCRIPT_HANDLE, WEB_PUSH_SCRIPT_HANDLE, HOST_URL],
+      keys: [
+        GENERAL_SCRIPT_HANDLE,
+        WEB_PUSH_SCRIPT_HANDLE,
+        WEB_PUSH_MULTI_DOMAIN_HANDLE,
+        HOST_URL,
+      ],
     });
   }
 
@@ -54,7 +68,7 @@ export const connectAccountService = async ({
     await sendLogEvent({
       orgId: accountInfo.orgId,
       errorMessage: 'API key is empty',
-      data: {domain: session.shop},
+      data: {domain: logDomain},
       message: EVENT_MESSAGES.ADD_API_KEY_FAILED,
       logLevel: 'ERROR'
     })
@@ -62,7 +76,7 @@ export const connectAccountService = async ({
     await sendLogEvent({
       orgId: accountInfo.orgId,
       errorMessage: '',
-      data: {domain: session.shop},
+      data: {domain: logDomain},
       message: EVENT_MESSAGES.ADD_API_KEY_SUCCESS,
       logLevel: 'INFO'
     })

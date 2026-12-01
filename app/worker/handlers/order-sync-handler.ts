@@ -6,11 +6,13 @@ import {
 } from "~/repositories/repositories.server";
 import { createOrders } from "~/api/create-orders";
 import { createClient } from "../services/create-client";
+import type { OfflineTokenManager } from "../services/offline-token-manager";
 import { getOrders } from "../services/get-orders";
 import { getOrdersCount } from "../services/get-orders-count";
 import { createOrderPayload } from "../services/create-order-payload";
-import {sendLogEvent} from "~/api/send-log-event";
-import {EVENT_MESSAGES} from "~/config/constants";
+import { sendLogEvent } from "~/api/send-log-event";
+import { EVENT_MESSAGES } from "~/config/constants";
+import { normalizeYespoItems } from "~/utils/normalize-yespo-items";
 
 const ORDERS_CHUNK_SIZE = 150; // Shopify max limit 250 (this does not include 100 lineItems in each orders)
 
@@ -45,15 +47,16 @@ export const orderSyncHandler = async (
   accessToken: string,
   apiKey: string,
   shopId: number,
-  orgId?: number | null
+  orgId?: number | null,
+  tokenManager?: OfflineTokenManager,
 ) => {
   console.log(`⏳ Synchronizing orders start for ${shop}`);
-  console.log("shop", shop);
-  console.log("accessToken", accessToken);
 
-  const client = createClient({ shop, accessToken });
+  const shopRecord = await shopRepository.getShop(shop);
+  const logDomain = shopRecord?.domain || shop;
+
+  const client = createClient({ shop, accessToken, tokenManager });
   const ordersCount = await getOrdersCount({ client });
-  console.log("Total orders count", ordersCount, "\n");
 
   let cursor: string | null | undefined = null;
   let totalSkippedCount = 0;
@@ -63,7 +66,6 @@ export const orderSyncHandler = async (
   try {
     do {
       try {
-        console.log("\n", "Chunk start:");
         const shopData = await shopRepository.getShop(shop);
 
         if (shopData?.isOrderSyncEnabled) {
@@ -77,9 +79,10 @@ export const orderSyncHandler = async (
 
           const orderIds = orders.map((order) => order.id);
           const orderSyncs =
-            await orderSyncRepository.getOrderSyncByOrderIds(orderIds);
+            await orderSyncRepository.getOrderSyncByOrderIds(shopId, orderIds);
 
           const ordersData: Order[] = [];
+          const sentOrders: typeof orders = [];
 
           let chunkSkippedCount = 0;
           let chunkFailedCount = 0;
@@ -93,8 +96,43 @@ export const orderSyncHandler = async (
             const orderSyncUpdatedDate = orderSync?.updatedAt?.getTime() ?? 0;
 
             if (orderUpdatedDate > orderSyncUpdatedDate) {
-              const orderData = createOrderPayload(order);
+              const orderData = createOrderPayload(order, logDomain);
               ordersData.push(orderData);
+              sentOrders.push(order);
+            } else {
+              chunkSkippedCount++;
+            }
+          }
+
+          if (ordersData?.length > 0) {
+            const contactsUpdateResponse = await createOrders({
+              apiKey,
+              orders: ordersData,
+              domain: logDomain,
+              orgId,
+            });
+
+            if (contactsUpdateResponse?.failedOrders) {
+              if (Array.isArray(contactsUpdateResponse?.failedOrders)) {
+                chunkFailedCount = contactsUpdateResponse?.failedOrders?.length;
+              } else {
+                chunkFailedCount = 1;
+              }
+            }
+
+            const failedOrderIds = new Set(
+              normalizeYespoItems(
+                contactsUpdateResponse?.failedOrders as
+                  | { order?: Partial<Order> }
+                  | { order?: Partial<Order> }[]
+                  | undefined,
+              ).map((failed) => String(failed?.order?.externalOrderId)),
+            );
+
+            for (const [index, order] of sentOrders.entries()) {
+              if (failedOrderIds.has(ordersData[index].externalOrderId)) {
+                continue;
+              }
 
               await orderSyncRepository.createOrUpdateOrderSync({
                 orderId: order.id,
@@ -106,25 +144,6 @@ export const orderSyncHandler = async (
                   },
                 },
               });
-            } else {
-              chunkSkippedCount++;
-            }
-          }
-
-          if (ordersData?.length > 0) {
-            const contactsUpdateResponse = await createOrders({
-              apiKey,
-              orders: ordersData,
-              domain: shop,
-              orgId
-            });
-
-            if (contactsUpdateResponse?.failedOrders) {
-              if (Array.isArray(contactsUpdateResponse?.failedOrders)) {
-                chunkFailedCount = contactsUpdateResponse?.failedOrders?.length;
-              } else {
-                chunkFailedCount = 1;
-              }
             }
           }
 
@@ -134,21 +153,16 @@ export const orderSyncHandler = async (
 
           await sendLogEvent({
             orgId,
-            errorMessage: '',
+            errorMessage: "",
             data: {
-              domain: shop,
+              domain: logDomain,
               offset: ORDERS_CHUNK_SIZE,
               responseBody: ordersData,
-              statusCode: 200
+              statusCode: 200,
             },
             message: EVENT_MESSAGES.SEND_ORDERS_BULK_SUCCESS,
-            logLevel: 'INFO'
-          })
-
-          console.log("Total orders in chunk:", orders?.length);
-          console.log("Total skipped orders in chunk:", chunkSkippedCount);
-          console.log("Total sent orders to sync:", ordersData?.length);
-          console.log("Total failed orders sync:", chunkFailedCount);
+            logLevel: "INFO",
+          });
 
           await orderSyncLogRepository.createOrUpdateOrderSyncLog({
             status: "IN_PROGRESS",
@@ -167,20 +181,20 @@ export const orderSyncHandler = async (
           cursor = null;
         }
       } catch (error: any) {
-        console.error("Error orders sync in chunk", error);
+        console.error("Error orders sync in chunk", error?.stack ?? error);
 
         await sendLogEvent({
           orgId,
-          errorMessage:  `Error bulk orders sync ${error?.message}`,
+          errorMessage: `Error bulk orders sync ${error?.message}`,
           data: {
-            domain: shop,
+            domain: logDomain,
             offset: ORDERS_CHUNK_SIZE,
             responseBody: {},
-            statusCode: error?.status ?? 400
+            statusCode: error?.status ?? 400,
           },
           message: EVENT_MESSAGES.SEND_ORDERS_BULK_FAILED,
-          logLevel: 'ERROR'
-        })
+          logLevel: "ERROR",
+        });
 
         throw Error(error);
       }
@@ -213,6 +227,21 @@ export const orderSyncHandler = async (
           id: shopId,
         },
       },
+    });
+
+    await sendLogEvent({
+      orgId,
+      errorMessage: `Orders sync failed: ${error?.message}`,
+      data: JSON.stringify({
+        domain: logDomain,
+        skippedCount: totalSkippedCount,
+        failedCount: totalFailedCount,
+        syncedCount: totalSyncedCount,
+        totalCount: ordersCount,
+        statusCode: error?.status ?? 500,
+      }),
+      message: EVENT_MESSAGES.SEND_ORDERS_BULK_FAILED,
+      logLevel: "ERROR",
     });
 
     return;

@@ -6,13 +6,80 @@ import {
 } from "~/repositories/repositories.server";
 import { updateContacts } from "~/api/update-contacts";
 import { createClient } from "../services/create-client";
+import type { OfflineTokenManager } from "../services/offline-token-manager";
 import { getCustomers } from "../services/get-customers";
 import { getCustomersCount } from "../services/get-customers-count";
 import { createContactPayload } from "../services/create-contact-payload";
+import { fetchContactMarketContext } from "~/services/fetch-contact-market-context.server";
 import {sendLogEvent} from "~/api/send-log-event";
 import {EVENT_MESSAGES} from "~/config/constants";
+import { normalizeYespoItems } from "~/utils/normalize-yespo-items";
 
 const CUSTOMERS_CHUNK_SIZE = 200; // Shopify max limit 250
+
+type FailedContacts = Partial<Contact> | Partial<Contact>[] | undefined;
+
+const getChannelKeys = (contact: Partial<Contact> | null | undefined) => {
+  const channels = normalizeYespoItems(contact?.channels)
+    .map((channel) => ({
+      type: channel?.type,
+      value: String(channel?.value ?? "").trim(),
+    }))
+    .filter((channel) => channel.value);
+
+  return {
+    hasChannels: channels.length > 0,
+    emails: channels
+      .filter((channel) => channel.type === "email")
+      .map((channel) => channel.value.toLowerCase()),
+    phones: channels
+      .filter((channel) => channel.type === "sms")
+      .map((channel) => channel.value.replace(/\D/g, ""))
+      .filter(Boolean),
+  };
+};
+
+/**
+ * Yespo returns rejected contacts without externalCustomerId, so match them by
+ * email, then by phone. A contact rejected without channels matches every sent
+ * contact without an email or phone digits. If any rejected contact matches
+ * nothing, or fewer contacts are matched than rejected, all sent contacts are
+ * returned, because any of them could be the rejected one.
+ */
+const getRejectedIndexes = (
+  contactsData: Contact[],
+  failedContacts: FailedContacts,
+): Set<number> => {
+  const failedItems = normalizeYespoItems(failedContacts || undefined);
+  const sentKeys = contactsData.map(getChannelKeys);
+  const rejectedIndexes = new Set<number>();
+  const findSent = (isMatch: (sent: (typeof sentKeys)[number]) => boolean) =>
+    [...sentKeys.keys()].filter((index) => isMatch(sentKeys[index]));
+
+  for (const failedContact of failedItems) {
+    const failed = getChannelKeys(failedContact);
+
+    let matched = failed.hasChannels
+      ? findSent((sent) => sent.emails.some((val) => failed.emails.includes(val)))
+      : findSent((sent) => !sent.emails.length && !sent.phones.length);
+
+    if (matched.length === 0) {
+      matched = findSent((sent) =>
+        sent.phones.some((val) => failed.phones.includes(val)),
+      );
+    }
+
+    if (matched.length === 0) {
+      return new Set(contactsData.keys());
+    }
+
+    matched.forEach((index) => rejectedIndexes.add(index));
+  }
+
+  return rejectedIndexes.size < failedItems.length
+    ? new Set(contactsData.keys())
+    : rejectedIndexes;
+};
 
 /**
  * Syncs customer list from Shopify with contact list in Yespo.
@@ -44,15 +111,17 @@ export const customerSyncHandler = async (
   accessToken: string,
   apiKey: string,
   shopId: number,
-  orgId?: number | null
+  orgId?: number | null,
+  tokenManager?: OfflineTokenManager,
 ) => {
   console.log(`⏳ Synchronizing customers start for ${shop}`);
-  console.log("shop", shop);
-  console.log("accessToken", accessToken);
 
-  const client = createClient({ shop, accessToken });
+  const shopRecord = await shopRepository.getShop(shop);
+  const logDomain = shopRecord?.domain || shop;
+  const marketContext = await fetchContactMarketContext(shop);
+
+  const client = createClient({ shop, accessToken, tokenManager });
   const customersCount = await getCustomersCount({ client });
-  console.log("Total customers count", customersCount, "\n");
 
   let cursor: string | null | undefined = null;
   let totalSkippedCount = 0;
@@ -62,7 +131,6 @@ export const customerSyncHandler = async (
   try {
     do {
       try {
-        console.log("\n", "Chunk start:");
         const shopData = await shopRepository.getShop(shop);
 
         if (shopData?.isContactSyncEnabled) {
@@ -77,10 +145,12 @@ export const customerSyncHandler = async (
           const customerIds = customers.map((customer) => customer.id);
           const customerSyncs =
             await customerSyncRepository.getCustomerSyncByCustomerIds(
+              shopId,
               customerIds,
             );
 
           const contactsData: Contact[] = [];
+          const sentCustomers: typeof customers = [];
 
           let chunkSkippedCount = 0;
           let chunkFailedCount = 0;
@@ -96,19 +166,9 @@ export const customerSyncHandler = async (
               customerSync?.updatedAt?.getTime() ?? 0;
 
             if (customerUpdatedDate > customerSyncUpdatedDate) {
-              const contact = createContactPayload(customer);
+              const contact = createContactPayload(customer, marketContext);
               contactsData.push(contact);
-
-              await customerSyncRepository.createOrUpdateCustomerSync({
-                customerId: customer.id,
-                createdAt: customer.createdAt,
-                updatedAt: customer.updatedAt,
-                shop: {
-                  connect: {
-                    id: shopId,
-                  },
-                },
-              });
+              sentCustomers.push(customer);
             } else {
               chunkSkippedCount++;
             }
@@ -118,7 +178,7 @@ export const customerSyncHandler = async (
             const contactsUpdateResponse = await updateContacts({
               apiKey,
               contactsData,
-              domain: shop,
+              domain: logDomain,
               orgId
             });
 
@@ -130,22 +190,48 @@ export const customerSyncHandler = async (
                 chunkFailedCount = 1;
               }
             }
+
+            let rejectedIndexes = getRejectedIndexes(
+              contactsData,
+              contactsUpdateResponse?.failedContacts as FailedContacts,
+            );
+
+            if (contactsUpdateResponse?.errorMessage) {
+              console.error(
+                "Error customers sync in chunk, Yespo errorMessage:",
+                contactsUpdateResponse.errorMessage,
+              );
+              chunkFailedCount = contactsData.length;
+              rejectedIndexes = new Set(contactsData.keys());
+            }
+
+            for (const [index, customer] of sentCustomers.entries()) {
+              if (rejectedIndexes.has(index)) {
+                continue;
+              }
+
+              await customerSyncRepository.createOrUpdateCustomerSync({
+                customerId: customer.id,
+                createdAt: customer.createdAt,
+                updatedAt: customer.updatedAt,
+                shop: {
+                  connect: {
+                    id: shopId,
+                  },
+                },
+              });
+            }
           }
 
           totalFailedCount += chunkFailedCount;
           totalSkippedCount += chunkSkippedCount;
           totalSyncedCount += contactsData?.length - chunkFailedCount;
 
-          console.log("Total customers in chunk:", customers?.length);
-          console.log("Total skipped customers in chunk:", chunkSkippedCount);
-          console.log("Total sent customers to sync:", contactsData?.length);
-          console.log("Total failed customers sync:", chunkFailedCount);
-
           await sendLogEvent({
             orgId,
             errorMessage: '',
             data: {
-              domain: shop,
+              domain: logDomain,
               offset: CUSTOMERS_CHUNK_SIZE,
               responseBody: contactsData,
               statusCode: 200
@@ -177,7 +263,7 @@ export const customerSyncHandler = async (
           orgId,
           errorMessage: `Error bulk customers sync ${error?.message}`,
           data: {
-            domain: shop,
+            domain: logDomain,
             offset: CUSTOMERS_CHUNK_SIZE,
             responseBody: {},
             statusCode: error?.status ?? 400

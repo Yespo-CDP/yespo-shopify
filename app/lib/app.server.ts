@@ -6,40 +6,50 @@ import {
   shopRepository,
   customerSyncLogRepository,
   orderSyncLogRepository,
+  productVariantSyncLogRepository,
+  marketSyncLogRepository,
 } from "~/repositories/repositories.server";
 import { connectAccountService } from "~/services/connect-account.server";
 import { disconnectAccountService } from "~/services/disconnect-account.server";
 import { connectGeneralScriptService } from "~/services/connect-general-script.server";
 import { connectWebPushScriptService } from "~/services/connect-webpush-script.server";
-import checkMarketsService from "~/services/check-markets.server";
 import checkScriptConnectionService from "~/services/check-script-connection.server";
 import checkThemeExtensionService from "~/services/check-theme-extension.server";
 import { authenticate } from "~/shopify.server";
+import afterAuth from "~/services/afterAuth.server";
 import i18n from "~/i18n.server";
 import { toggleWebTrackingServer } from "~/services/toggle-web-tracking.server";
 import { createGeneralDomain } from "~/api/create-general-domain.server";
-import { enqueueDataSyncTasks } from "~/services/queue";
-import {sendAccessTokenService} from "~/services/send-access-token.server";
-import {deleteAccessTokenService} from "~/services/delete-access-token.server";
-import {sendLogEvent} from "~/api/send-log-event";
-import {EVENT_MESSAGES} from "~/config/constants";
+import { getProductVariantSyncLogView } from "~/services/get-product-variant-sync-log.server";
+import {
+  enqueueDataSyncTasks,
+  enqueueMarketSyncTaskForShopUrl,
+} from "~/services/queue";
+import { sendAccessTokenService } from "~/services/send-access-token.server";
+import { deleteAccessTokenService } from "~/services/delete-access-token.server";
+import { sendLogEvent } from "~/api/send-log-event";
+import { EVENT_MESSAGES } from "~/config/constants";
 import switchAppInboxScriptServer from "~/services/switch-app-inbox-script-mode.server";
+import { enableProductSyncForRollout } from "~/services/enable-product-sync-for-rollout.server";
+import { ensureWebPushMultiDomain } from "~/services/ensure-web-push-multi-domain.server";
+import { shouldEnableMarketSync } from "~/services/market-tracking";
+import { countEnabledMarkets } from "~/services/sync-market-tracking-metafield.server";
 
 /**
  * Loader function for initializing data needed on the page.
  *
  * This function authenticates the admin, retrieves shop information,
- * checks whether there are too many markets, verifies script connection status,
+ * verifies script connection status,
  * and fetches account info from an external API if an API key exists.
  *
  * @param {LoaderFunctionArgs} args - The arguments containing the request.
  * @returns {Promise<{
- *   shop: Shop | null,
+ *   shop: { apiKey (fully masked with "*"), isAppInboxEnabled, isWebTrackingEnabled, productSyncNoticePending, isContactSyncEnabled, isOrderSyncEnabled, isProductVariantSyncEnabled } | null,
  *   account: Account | null,
  *   scriptConnectionStatus: any,
- *   isMarketsOverflowing: boolean,
  *   customersSyncLog: CustomerSyncLog[],
  *   orderSyncLog: OrderSyncLog[],
+ *   productVariantSyncLog: ProductVariantSyncLog[],
  *   ENV: {
  *     DOCK_URL: string,
  *     PLATFORM_URL: string
@@ -49,36 +59,96 @@ import switchAppInboxScriptServer from "~/services/switch-app-inbox-script-mode.
 
 export const loaderHandler = async ({ request }: LoaderFunctionArgs) => {
   const { admin, session } = await authenticate.admin(request);
-  const shop = await shopRepository.getShop(session.shop);
+  let shop = await shopRepository.getShop(session.shop);
+  if (!shop) {
+    await afterAuth({ session, admin });
+    shop = await shopRepository.getShop(session.shop);
+  }
+  if (shop?.productSyncAutoEnable) {
+    const enableMarketSync = await readMarketSyncEnabled(admin);
+    const rollout = await enableProductSyncForRollout({
+      shopUrl: session.shop,
+      scopes: session.scope,
+      isMarketSyncEnabled: enableMarketSync,
+    });
+    if (rollout === "enabled") {
+      shop = await shopRepository.getShop(session.shop);
+    }
+  }
+  if (
+    shop?.isProductVariantSyncEnabled &&
+    shop.apiKey &&
+    !shop.isMarketSyncEnabled
+  ) {
+    const enableMarketSync = await readMarketSyncEnabled(admin);
+    if (enableMarketSync) {
+      await shopRepository.updateShop(session.shop, {
+        isMarketSyncEnabled: true,
+      });
+      await enqueueMarketSyncTaskForShopUrl(session.shop);
+      shop = await shopRepository.getShop(session.shop);
+    }
+  }
+  if (shop) {
+    await ensureWebPushMultiDomain({
+      admin,
+      shopUrl: session.shop,
+      scopes: session.scope,
+    });
+  }
   const customersSyncLog =
     await customerSyncLogRepository.getCustomerSyncLogByShop(session.shop);
   const orderSyncLog = await orderSyncLogRepository.getOrderSyncLogByShop(
     session.shop,
   );
-  const isMarketsOverflowing = await checkMarketsService({ admin, domain: session.shop, orgId: shop?.orgId });
-  const scriptConnectionStatus = await checkScriptConnectionService({ admin, domain: session.shop, orgId: shop?.orgId });
+  const productVariantSyncLog = await getProductVariantSyncLogView(
+    session.shop,
+  );
+  const marketSyncLogs = await marketSyncLogRepository.getByShop(session.shop);
+  const logDomain = shop?.domain || session.shop;
+  const scriptConnectionStatus = await checkScriptConnectionService({
+    admin,
+    domain: logDomain,
+    orgId: shop?.orgId,
+  });
 
   let account: Account | null = null;
   if (shop?.apiKey) {
     try {
-      account = await getAccountInfo({ apiKey: shop.apiKey, domain: session.shop, orgId: shop.orgId});
+      account = await getAccountInfo({
+        apiKey: shop.apiKey,
+        domain: logDomain,
+        orgId: shop.orgId,
+      });
     } catch (error) {
       console.error(error);
       account = null;
     }
   }
-
   return {
-    shop,
+    shop: shop && {
+      apiKey: maskApiKey(shop.apiKey ?? ""),
+      isAppInboxEnabled: shop.isAppInboxEnabled,
+      isWebTrackingEnabled: shop.isWebTrackingEnabled,
+      productSyncNoticePending: shop.productSyncNoticePending,
+      isContactSyncEnabled: shop.isContactSyncEnabled,
+      isOrderSyncEnabled: shop.isOrderSyncEnabled,
+      isProductVariantSyncEnabled: shop.isProductVariantSyncEnabled,
+    },
     account,
     scriptConnectionStatus: {
       isThemeExtensionActive: scriptConnectionStatus.isThemeExtensionActive,
-      isGeneralScriptExist: shop?.isGeneralScriptInstalled || scriptConnectionStatus.isGeneralScriptExist,
-      isWebPushScriptExist: shop?.isWebPushScriptInstalled || scriptConnectionStatus.isWebPushScriptExist,
+      isGeneralScriptExist:
+        shop?.isGeneralScriptInstalled ||
+        scriptConnectionStatus.isGeneralScriptExist,
+      isWebPushScriptExist:
+        shop?.isWebPushScriptInstalled ||
+        scriptConnectionStatus.isWebPushScriptExist,
     },
-    isMarketsOverflowing,
     customersSyncLog,
     orderSyncLog,
+    productVariantSyncLog,
+    marketSyncLogs,
     ENV: {
       DOCK_URL: process.env.DOCK_URL ?? "https://docs.yespo.io",
       PLATFORM_URL: process.env.PLATFORM_URL ?? "https://my.yespo.io",
@@ -122,6 +192,7 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
     script?: string;
     webTracking?: string;
     dataSync?: string;
+    productSync?: string;
     appInbox?: string;
   } = {};
   const success: {
@@ -140,7 +211,11 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
       await disconnectAccountService({ session, admin });
 
       if (shop?.apiKey) {
-        await deleteAccessTokenService({apiKey: shop.apiKey, domain: shop.shopUrl, orgId: shop.orgId})
+        await deleteAccessTokenService({
+          apiKey: shop.apiKey,
+          domain: shop.domain || shop.shopUrl,
+          orgId: shop.orgId,
+        });
       }
     } catch (error: any) {
       errors.apiKey = t(`AccountConnectionSection.errors.${error.message}`);
@@ -149,23 +224,29 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
         orgId: shop?.orgId,
         errorMessage: `Account is not disconnected`,
         data: {
-          domain: session.shop,
+          domain: shop?.domain || session.shop,
           requestBody: {},
           responseBody: error,
-          statusCode: error?.status ?? 500
+          statusCode: error?.status ?? 500,
         },
         message: EVENT_MESSAGES.CUSTOM_LOG_DISCONNECT_ACCOUNT_ERROR,
-        logLevel: 'ERROR'
-      })
+        logLevel: "ERROR",
+      });
 
       return { success, errors };
     }
   }
 
   if (intent === "account-connection") {
-    const apiKey = formData.get("apiKey")?.toString();
+    const apiKey = formData.get("apiKey")?.toString().trim();
     if (!apiKey) {
       errors.apiKey = t("AccountConnectionSection.errors.emptyApiKey");
+      return { success, errors };
+    }
+
+    // The field holds the masked stored key: nothing to connect.
+    const storedApiKey = (await shopRepository.getShop(session.shop))?.apiKey;
+    if (storedApiKey && /^\*+$/.test(apiKey)) {
       return { success, errors };
     }
 
@@ -200,20 +281,23 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
 
       await shopRepository.updateShop(session.shop, {
         isGeneralScriptInstalled,
-        isWebPushScriptInstalled
-      })
+        isWebPushScriptInstalled,
+      });
 
       if (session.accessToken) {
         //Send access token to Yespo
         await sendAccessTokenService({
           apiKey: shop.apiKey,
           domain: session.shop,
-          accessToken:session.accessToken
-        })
+          logDomain: shop.domain || session.shop,
+          accessToken: session.accessToken,
+        });
       }
-
     } catch (error: any) {
-      errors.apiKey = t(`AccountConnectionSection.errors.${error.message}`);
+      errors.apiKey = t([
+        `AccountConnectionSection.errors.${error.message}`,
+        "AccountConnectionSection.errors.unknownError",
+      ]);
       return { success, errors };
     }
   }
@@ -223,8 +307,8 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
       const shop = await shopRepository.getShop(session.shop);
       const isThemeExtensionActive = await checkThemeExtensionService({
         admin,
-        domain: session.shop,
-        orgId: shop?.orgId
+        domain: shop?.domain || session.shop,
+        orgId: shop?.orgId,
       });
 
       success.connection = {
@@ -250,7 +334,7 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
         const connectedData = await createGeneralDomain({
           apiKey: shop.apiKey,
           domain: shop.domain,
-          orgId: shop.orgId
+          orgId: shop.orgId,
         });
 
         await shopRepository.updateShop(shop.domain, {
@@ -260,7 +344,7 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
 
       await toggleWebTrackingServer({
         shopId: shop.shopId,
-        domain: shop.shopUrl,
+        domain: shop.domain || shop.shopUrl,
         enabled: true,
         admin,
       });
@@ -280,7 +364,7 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
 
       await toggleWebTrackingServer({
         shopId: shop.shopId,
-        domain: shop.shopUrl,
+        domain: shop.domain || shop.shopUrl,
         enabled: false,
         admin,
       });
@@ -290,7 +374,7 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
     }
   }
 
-  if (intent === "data-sync-enable") {
+  if (intent === "customers-orders-sync-enable") {
     const shop = await shopRepository.getShop(session.shop);
     try {
       if (!shop) {
@@ -329,31 +413,35 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
         },
       });
 
-      await enqueueDataSyncTasks({ session, shop });
+      await enqueueDataSyncTasks({
+        session,
+        shop,
+        kinds: ["customer", "order"],
+      });
 
       await sendLogEvent({
         orgId: shop.orgId,
-        errorMessage: '',
-        data: {domain: session.shop},
+        errorMessage: "",
+        data: JSON.stringify({ domain: shop?.domain || session.shop }),
         message: EVENT_MESSAGES.DATA_SYNC_ENABLED,
-        logLevel: 'INFO'
-      })
+        logLevel: "INFO",
+      });
     } catch (error: any) {
       errors.dataSync = t("DataSyncSection.errors.notEnabled");
 
       await sendLogEvent({
         orgId: shop?.orgId,
         errorMessage: error?.message,
-        data: {domain: session.shop},
+        data: JSON.stringify({ domain: shop?.domain || session.shop }),
         message: EVENT_MESSAGES.DATA_SYNC_FAILED,
-        logLevel: 'ERROR'
-      })
+        logLevel: "ERROR",
+      });
 
       return { success, errors };
     }
   }
 
-  if (intent === "data-sync-disable") {
+  if (intent === "customers-orders-sync-disable") {
     const shop = await shopRepository.getShop(session.shop);
     try {
       if (!shop) {
@@ -368,22 +456,126 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
 
       await sendLogEvent({
         orgId: shop?.orgId,
-        errorMessage: '',
-        data: {domain: session.shop},
+        errorMessage: "",
+        data: JSON.stringify({ domain: shop?.domain || session.shop }),
         message: EVENT_MESSAGES.DATA_SYNC_DISABLED,
-        logLevel: 'INFO'
-      })
-
+        logLevel: "INFO",
+      });
     } catch (error: any) {
       errors.dataSync = t("DataSyncSection.errors.notDisabled");
 
       await sendLogEvent({
         orgId: shop?.orgId,
         errorMessage: error?.message,
-        data: {domain: session.shop},
+        data: JSON.stringify({ domain: shop?.domain || session.shop }),
         message: EVENT_MESSAGES.DATA_SYNC_FAILED,
-        logLevel: 'ERROR'
-      })
+        logLevel: "ERROR",
+      });
+      return { success, errors };
+    }
+  }
+
+  if (intent === "products-sync-enable") {
+    const shop = await shopRepository.getShop(session.shop);
+    try {
+      if (!shop) {
+        errors.productSync = t("General.errors.shopNotFound");
+        return { success, errors };
+      }
+
+      const enableMarketSync = await readMarketSyncEnabled(admin);
+      await shopRepository.updateShop(shop.domain, {
+        isProductVariantSyncEnabled: true,
+        isMarketSyncEnabled: enableMarketSync,
+      });
+
+      await productVariantSyncLogRepository.createOrUpdateProductVariantSyncLog(
+        {
+          status: "NOT_STARTED",
+          skippedCount: 0,
+          syncedCount: 0,
+          failedCount: 0,
+          totalCount: 0,
+          shop: {
+            connect: {
+              id: shop.id,
+            },
+          },
+        },
+      );
+
+      await enqueueDataSyncTasks({
+        session,
+        shop,
+        kinds: ["product"],
+      });
+
+      await sendLogEvent({
+        orgId: shop.orgId,
+        errorMessage: "",
+        data: JSON.stringify({ domain: shop?.domain || session.shop }),
+        message: EVENT_MESSAGES.PRODUCT_SYNC_ENABLED,
+        logLevel: "INFO",
+      });
+    } catch (error: any) {
+      errors.productSync = t("DataSyncSection.errors.productSyncNotEnabled");
+
+      await sendLogEvent({
+        orgId: shop?.orgId,
+        errorMessage: error?.message,
+        data: JSON.stringify({ domain: shop?.domain || session.shop }),
+        message: EVENT_MESSAGES.PRODUCT_SYNC_FAILED,
+        logLevel: "ERROR",
+      });
+
+      return { success, errors };
+    }
+  }
+
+  if (intent === "dismiss-product-sync-notice") {
+    const shop = await shopRepository.getShop(session.shop);
+    if (!shop) {
+      errors.productSync = t("General.errors.shopNotFound");
+      return { success, errors };
+    }
+
+    await shopRepository.updateShop(session.shop, {
+      productSyncNoticePending: false,
+    });
+  }
+
+  if (intent === "products-sync-disable") {
+    const shop = await shopRepository.getShop(session.shop);
+    try {
+      if (!shop) {
+        errors.productSync = t("General.errors.shopNotFound");
+        return { success, errors };
+      }
+
+      await shopRepository.updateShop(shop.domain, {
+        isProductVariantSyncEnabled: false,
+        isMarketSyncEnabled: false,
+        productSyncNoticePending: false,
+        productSyncAutoEnable: false,
+      });
+
+      await sendLogEvent({
+        orgId: shop?.orgId,
+        errorMessage: "",
+        data: JSON.stringify({ domain: shop?.domain || session.shop }),
+        message: EVENT_MESSAGES.PRODUCT_SYNC_DISABLED,
+        logLevel: "INFO",
+      });
+    } catch (error: any) {
+      errors.productSync = t("DataSyncSection.errors.productSyncNotDisabled");
+
+      await sendLogEvent({
+        orgId: shop?.orgId,
+        errorMessage: error?.message,
+        data: JSON.stringify({ domain: shop?.domain || session.shop }),
+        message: EVENT_MESSAGES.PRODUCT_SYNC_FAILED,
+        logLevel: "ERROR",
+      });
       return { success, errors };
     }
   }
@@ -405,8 +597,8 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
     });
 
     await shopRepository.updateShop(session.shop, {
-      isGeneralScriptInstalled
-    })
+      isGeneralScriptInstalled,
+    });
   }
 
   if (intent === "retry-install-webpush-script") {
@@ -425,8 +617,8 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
     });
 
     await shopRepository.updateShop(session.shop, {
-      isWebPushScriptInstalled
-    })
+      isWebPushScriptInstalled,
+    });
   }
 
   if (intent === "app-inbox-enable") {
@@ -437,16 +629,15 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
         return { success, errors };
       }
 
-      await shopRepository.updateShop(shop.domain, {
-        isAppInboxEnabled: true,
-      });
-
       await switchAppInboxScriptServer({
         enabled: true,
         admin,
         shopId: shop.shopId,
-      })
+      });
 
+      await shopRepository.updateShop(shop.domain, {
+        isAppInboxEnabled: true,
+      });
     } catch (error: any) {
       errors.dataSync = t("DataSyncSection.errors.notEnabled");
 
@@ -457,8 +648,8 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
           domain: shop?.domain,
         }),
         message: EVENT_MESSAGES.CUSTOM_LOG_APP_INBOX_MODE_ENABLED_ERROR,
-        logLevel: 'ERROR'
-      })
+        logLevel: "ERROR",
+      });
 
       return { success, errors };
     }
@@ -471,15 +662,15 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
         return { success, errors };
       }
 
-      await shopRepository.updateShop(shop.domain, {
-        isAppInboxEnabled: false,
-      });
-
       await switchAppInboxScriptServer({
         enabled: false,
         admin,
         shopId: shop.shopId,
-      })
+      });
+
+      await shopRepository.updateShop(shop.domain, {
+        isAppInboxEnabled: false,
+      });
     } catch (error: any) {
       errors.dataSync = t("DataSyncSection.errors.notDisabled");
 
@@ -490,13 +681,26 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
           domain: shop?.domain,
         }),
         message: EVENT_MESSAGES.CUSTOM_LOG_APP_INBOX_MODE_DISABLED_ERROR,
-        logLevel: 'ERROR'
-      })
+        logLevel: "ERROR",
+      });
 
       return { success, errors };
     }
   }
 
-
   return { success, errors };
 };
+
+// Same length as the key, no character of it stays visible.
+function maskApiKey(apiKey: string): string {
+  return "*".repeat(apiKey.length);
+}
+
+async function readMarketSyncEnabled(admin: any): Promise<boolean> {
+  try {
+    return shouldEnableMarketSync(await countEnabledMarkets(admin));
+  } catch (error) {
+    console.error("Failed to read shop markets for product sync", error);
+    return false;
+  }
+}
