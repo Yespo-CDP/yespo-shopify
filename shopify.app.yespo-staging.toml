@@ -64,5 +64,19 @@ url = "https://push.yespo.tech"
 subpath = "yespo-proxy"
 prefix = "apps"
 
+[network_access]
+allowed_sources = [
+  # App backend: /public/event-data and /public/app-inbox/get-token
+  "https://yespo-app-staging-8808474e5fbb.herokuapp.com",
+  # App proxy
+  "https://push.yespo.tech",
+  # Yespo SDK, Web Push and forms
+  "https://*.yespo.io",
+  "https://*.esputnik.com",
+  # Fonts used by Yespo forms
+  "https://fonts.googleapis.com",
+  "https://fonts.gstatic.com",
+]
+
 [pos]
 embedded = false
