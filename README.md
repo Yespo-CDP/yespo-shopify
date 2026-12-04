@@ -950,7 +950,7 @@ Configuration files in this repository:
 - `shopify.app.yespo-staging.toml` – staging app.
 - `shopify.app.*-dev.toml` – local development apps. Only this name pattern is ignored by git (`.gitignore`); create your own with `npm run config:link` and give it a name ending in `-dev`.
 
-`npm run config:use -- <config-name>` (`shopify app config use`) makes a file the default for Shopify CLI commands, for example `npm run config:use -- yespo-staging`. `npm run dev` and `npm run deploy` use that default; to use another file for one command, pass it explicitly, for example `npm run deploy -- --config <config-name>`. Keep `[webhooks]` (including `api_version`) and `[access_scopes]` identical in every file. Only the app identity, URLs and dev settings (`[build]`) differ between them.
+`npm run config:use -- <config-name>` (`shopify app config use`) makes a file the default for Shopify CLI commands, for example `npm run config:use -- yespo-staging`. `npm run dev` and `npm run deploy` use that default; to use another file for one command, pass it explicitly, for example `npm run deploy -- --config <config-name>`. Keep `[webhooks]` (including `api_version`) and `[access_scopes]` identical in every file. Only the app identity, URLs and dev settings (`[build]`) differ between them. In `[network_access]` the app proxy, Yespo and Google Fonts entries are identical in every file, and the first entry (the backend) matches the `application_url` of its own file (see [Network access](#network-access)).
 
 The app requires the following access scopes (`scopes` in `[access_scopes]`; the `SCOPES` environment variable must have the same value):
 - `read_customers`
@@ -1000,6 +1000,11 @@ App proxy is used for web push notifications.
 - Subpath prefix: `apps`
 - Subpath: `yespo-proxy`
 - Proxy URL: `https://push.yespo.tech/`
+
+#### Network access:
+Shopify requires apps that run on the online store to declare the external servers the storefront calls ([Declare your app's network access](https://shopify.dev/docs/apps/build/security/storefront/declare-network-access)). Each `shopify.app*.toml` has a `[network_access]` section whose `allowed_sources` lists the app backend of that environment (the `application_url` host, used by `/public/event-data` and `/public/app-inbox/get-token`), the app proxy host `https://push.yespo.tech`, `https://*.yespo.io` and `https://*.esputnik.com` (Yespo SDK, Web Push and forms), and Google Fonts (`https://fonts.googleapis.com`, `https://fonts.gstatic.com`) for Yespo forms.
+
+If the staging or production backend domain changes or Yespo starts using hosts outside these domains, update `allowed_sources`, deploy the configuration (`npm run deploy`, or `npm run deploy -- --config yespo-staging` for staging, see [Deployment of Theme Extension & .toml Configuration](#deployment-of-theme-extension--toml-configuration)) and release the new version: the declaration only takes effect with a released version. A new `*-dev.toml` created with `npm run config:link` has no `[network_access]` section, so copy it from another file and set the first entry to your tunnel host. `npm run dev` applies the dev config to the dev store automatically, and with `automatically_update_urls_on_dev = true` it updates `application_url` when the tunnel changes but not `allowed_sources`, so update the backend entry by hand.
 
 ### Supported Languages
 The UI language follows the Shopify Admin locale. If the locale is not supported, the app falls back to `en`.
