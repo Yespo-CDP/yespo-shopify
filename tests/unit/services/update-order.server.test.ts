@@ -117,6 +117,42 @@ test("sends the presentment unit price as item cost", async () => {
   assert.equal(order.items[0]?.cost, 10);
 });
 
+test("sends the presentment unit price after discount allocations as item cost", async () => {
+  await run({
+    ...payload,
+    currency: "USD",
+    presentment_currency: "EUR",
+    line_items: [
+      {
+        id: 11,
+        variant_id: null,
+        name: "Shirt",
+        quantity: 2,
+        price: "100.00",
+        price_set: {
+          shop_money: { amount: "100.00", currency_code: "USD" },
+          presentment_money: { amount: "90.00", currency_code: "EUR" },
+        },
+        total_discount: "30.00",
+        discount_allocations: [
+          {
+            amount: "30.00",
+            amount_set: {
+              shop_money: { amount: "30.00", currency_code: "USD" },
+              presentment_money: { amount: "27.00", currency_code: "EUR" },
+            },
+          },
+        ],
+      },
+    ],
+  });
+
+  const [order] = createOrders.mock.calls[0].arguments[0].orders;
+  assert.equal(order.currency, "EUR");
+  assert.equal(order.items[0]?.quantity, 2);
+  assert.equal(order.items[0]?.cost, 76.5);
+});
+
 // Retries and stale payloads (improv2 task 03).
 
 for (const status of [429, 500, 503, undefined]) {
