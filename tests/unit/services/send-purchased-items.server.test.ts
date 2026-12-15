@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
 import type { Shop } from "../../../app/@types/shop";
+import type { PurchasedItemsEvent } from "../../../app/@types/purchasedItems";
 
 let eventData: unknown = null;
 let eventResult: () => Promise<boolean> = async () => true;
@@ -13,6 +14,11 @@ mock.module("../../../app/repositories/repositories.server", {
 mock.module("../../../app/api/send-purchased-items-event", {
   namedExports: { sendPurchasedItemsEvent },
 });
+
+const productsOf = () =>
+  (sendPurchasedItemsEvent.mock.calls[0].arguments[0] as {
+    purchasedItemsData: PurchasedItemsEvent;
+  }).purchasedItemsData.PurchasedItems.Products;
 
 const { sendPurchasedItemsService } = await import(
   "../../../app/services/send-purchased-items.server"
@@ -78,4 +84,52 @@ test("uses the line item id as productKey for items without a variant", async ()
     purchasedItemsData.PurchasedItems.Products.map((p: any) => p.productKey),
     ["11", "2"],
   );
+  assert.deepEqual(
+    productsOf().map((product) => product.unit_price),
+    ["5.00", "2.00"],
+  );
+});
+
+test("sends the unit price after discount allocations in the presentment currency", async () => {
+  const lineItem = {
+    id: 1,
+    variant_id: 11,
+    quantity: 2,
+    price: "100.00",
+    price_set: {
+      shop_money: { amount: "100.00", currency_code: "USD" },
+      presentment_money: { amount: "90.00", currency_code: "EUR" },
+    },
+    discount_allocations: [
+      {
+        amount: "30.00",
+        amount_set: {
+          shop_money: { amount: "30.00", currency_code: "USD" },
+          presentment_money: { amount: "27.00", currency_code: "EUR" },
+        },
+      },
+    ],
+  };
+
+  assert.equal(
+    await sendPurchasedItemsService(
+      { ...payload, presentment_currency: "EUR", line_items: [lineItem] },
+      shop,
+    ),
+    true,
+  );
+  const [product] = productsOf();
+  assert.equal(product.unit_price, "76.50");
+  assert.equal(product.price_currency_code, "EUR");
+  assert.equal(product.quantity, 2);
+});
+
+test("a line without presentment money gets the shop currency code", async () => {
+  assert.equal(
+    await sendPurchasedItemsService({ ...payload, presentment_currency: "EUR" }, shop),
+    true,
+  );
+  const [product] = productsOf();
+  assert.equal(product.unit_price, "5.00");
+  assert.equal(product.price_currency_code, "USD");
 });

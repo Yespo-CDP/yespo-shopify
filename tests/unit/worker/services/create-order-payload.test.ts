@@ -88,7 +88,7 @@ test("uses presentment money and currency when the buyer market differs", () => 
             id: "gid://shopify/LineItem/1",
             name: "Shirt",
             quantity: 1,
-            originalUnitPriceSet: {
+            discountedUnitPriceAfterAllDiscountsSet: {
               shopMoney: { amount: "4000.00", currencyCode: "UAH" },
               presentmentMoney: { amount: "100.00", currencyCode: "USD" },
             },
@@ -117,7 +117,7 @@ test("sends the unit price, not the line total, as item cost", () => {
             id: "gid://shopify/LineItem/1",
             name: "Shirt",
             quantity: 3,
-            originalUnitPriceSet: {
+            discountedUnitPriceAfterAllDiscountsSet: {
               shopMoney: { amount: "400.00", currencyCode: "UAH" },
               presentmentMoney: { amount: "10.00", currencyCode: "USD" },
             },
@@ -130,6 +130,40 @@ test("sends the unit price, not the line total, as item cost", () => {
   assert.equal(payload.currency, "USD");
   assert.equal(payload.items[0]?.quantity, 3);
   assert.equal(payload.items[0]?.cost, 10);
+});
+
+test("sends the unit price after all discounts without dividing it by quantity", () => {
+  const payload = createOrderPayload(
+    order({
+      lineItems: {
+        nodes: [
+          {
+            id: "gid://shopify/LineItem/1",
+            name: "Shirt",
+            quantity: 2,
+            discountedUnitPriceAfterAllDiscountsSet: {
+              shopMoney: { amount: "85.00", currencyCode: "USD" },
+              presentmentMoney: { amount: "85.00", currencyCode: "USD" },
+            },
+          },
+          {
+            id: "gid://shopify/LineItem/2",
+            name: "Gift",
+            quantity: 1,
+            discountedUnitPriceAfterAllDiscountsSet: {
+              shopMoney: { amount: "0.00", currencyCode: "USD" },
+              presentmentMoney: { amount: "0.00", currencyCode: "USD" },
+            },
+          },
+        ],
+      },
+    }),
+  );
+
+  assert.deepEqual(
+    payload.items.map((item) => item.cost),
+    [85, 0],
+  );
 });
 
 test("falls back to shop money when presentment money is absent", () => {

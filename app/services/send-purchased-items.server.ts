@@ -6,6 +6,7 @@ import { v4 as uuidv4 } from "uuid";
 import type { PurchasedItemsEvent } from "~/@types/purchasedItems";
 import { sendPurchasedItemsEvent } from "~/api/send-purchased-items-event";
 import { readMarketId } from "~/services/market-tracking";
+import { lineItemNetUnitPrice } from "~/services/presentment-money";
 
 /**
  * Sends purchased items event data to the tracking service based on the given webhook payload and shop.
@@ -65,13 +66,15 @@ export const sendPurchasedItemsService = async (
     const marketId = readMarketId(eventData.marketId) ?? undefined;
 
     const productsData = payload.line_items.map((item: any) => {
-      const presentment = item.price_set?.presentment_money;
+      const unitPrice = lineItemNetUnitPrice(item, {
+        presentment: payload.presentment_currency,
+        shop: payload.currency,
+      });
       return {
         productKey: String(item.variant_id ?? item.id),
-        unit_price: presentment?.amount ?? item.price,
+        unit_price: unitPrice.amount,
         quantity: item.quantity,
-        price_currency_code:
-          presentment?.currency_code ?? payload.presentment_currency ?? payload.currency,
+        price_currency_code: unitPrice.currencyCode,
       };
     });
 

@@ -107,7 +107,7 @@ export interface OrderData {
       id: string;
       name: string;
       quantity: number;
-      originalUnitPriceSet?: MoneyBag;
+      discountedUnitPriceAfterAllDiscountsSet?: MoneyBag;
       variant?: {
         id: string;
         image?: { url?: string | null } | null;
@@ -401,6 +401,20 @@ export interface OrderCreatePayload {
     sku: string;
     taxable: boolean;
     title: string;
+    discount_allocations?: {
+      amount: string;
+      discount_application_index?: number;
+      amount_set?: {
+        shop_money: {
+          amount: string;
+          currency_code: string;
+        };
+        presentment_money?: {
+          amount: string;
+          currency_code: string;
+        };
+      };
+    }[];
     total_discount: string;
     total_discount_set?: {
       shop_money: {
