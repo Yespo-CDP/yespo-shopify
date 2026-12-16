@@ -39,8 +39,8 @@ const resolved = [
   { name: "primary and a secondary", locales: [uk, locale("en")], stored: null, expected: ["uk", ["en"]] },
   { name: "an unpublished locale is skipped", locales: [uk, locale("en"), locale("pl", false, false)], stored: null, expected: ["uk", ["en"]] },
   { name: "an empty stored language counts as none", locales: [uk, locale("en")], stored: "", expected: ["uk", ["en"]] },
-  { name: "the stored language wins over the primary", locales: [uk, locale("pl")], stored: "en", expected: ["en", ["pl"]] },
-  { name: "the stored language is not translated", locales: [uk, locale("en")], stored: "en", expected: ["en", []] },
+  { name: "the primary wins over the stored language", locales: [uk, locale("pl")], stored: "en", expected: ["uk", ["pl"]] },
+  { name: "a stored language that is not primary is translated", locales: [uk, locale("en")], stored: "en", expected: ["uk", ["en"]] },
 ] as const;
 
 for (const { name, locales, stored, expected } of resolved) {
