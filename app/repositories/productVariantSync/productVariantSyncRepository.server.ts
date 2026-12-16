@@ -59,8 +59,10 @@ export default interface ProductVariantSyncRepository {
   /**
    * Returns all variant IDs currently tracked for a given shop.
    * Used to detect variants that have been deleted from Shopify.
+   * With `createdBefore`, only rows whose `createdAt` (the Shopify creation
+   * time of the variant) is earlier.
    */
-  getVariantIdsByShop(shopId: number): Promise<string[]>;
+  getVariantIdsByShop(shopId: number, createdBefore?: Date): Promise<string[]>;
 
   /**
    * Returns all variant IDs tracked for a specific Shopify product GID.
