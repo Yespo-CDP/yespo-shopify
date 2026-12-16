@@ -1,6 +1,8 @@
-# Yespo Shopify App
+# Yespo Shopify App: Email Marketing, Web Push & Pop-ups
 
-Shopify app for integration Yespo with Shopify.
+Yespo is a [Shopify app](https://yespo.io/shopify) that connects your store to the Yespo customer data platform (CDP). It syncs customers, orders and products, tracks shopper behavior and sets up web push notifications and pop-ups for omnichannel marketing automation: email, SMS, push notifications and App Inbox.
+
+[App overview](https://yespo.io/shopify) · [Installation guide](https://docs.yespo.io/docs/integrating-with-shopify)
 
 ### Purpose
 The app allows merchants to:
@@ -764,6 +766,22 @@ Cart-to-session mappings (`EventData`: `cartToken` + Yespo cookie `sc`) expire a
 The same `signedData` and `signature` are sent by `yespoAppAuthCallback` to `POST /public/app-inbox/get-token` (see [APP Inbox](#app-inbox)).
 
 The key is written on install and sign-in (`afterAuth`) and cleared in the database on uninstall. `npm run seed:shop-keys` enqueues a job per active shop without a key (queue `shop-public-key`, processed by the `worker`); the Heroku web process runs it on every start. The web process and the worker must use the same `SHOP_ENCRYPTION_KEY`. When the value changes, a shop gets a new key at its next `afterAuth`. The seeding takes only shops without a key, so on its own it does not update existing keys. To rotate all shops at once, set the new value on both, set `publicApiKey = null` for all shops and then run the seeding; until then the carts of these shops are saved without the customer. After a shop's key changes, its storefront pages opened earlier get 400 until they are reloaded.
+
+#### Re-syncing failed products
+
+`npm run resync:failed-products` re-sends to Yespo the products of the listed shops that have at least one variant Yespo did not accept (`ProductVariantSync.syncFailed = true`). Each such product is queued like a `products/update` webhook. On Heroku:
+
+```bash
+heroku run "npm run resync:failed-products -- a.myshopify.com,b.com" -a <app>
+```
+
+- Enter a shop as `xxx.myshopify.com` or exactly as its primary domain, comma-separated.
+- The `worker` dyno processes the jobs in the `product-webhooks` queue, one job at a time for all shops (on purpose, see `worker.ts`). Each product costs about 6–9 Shopify GraphQL requests and a Yespo request; the re-sync jobs leave the delay together, and live product webhooks of **all** shops wait behind them. The script prints the product count of each shop before queueing; pass shops in small batches.
+- For large volumes, use the full sync of the shop instead ("Disable → Enable" in the admin): it runs in the separate `data-sync` queue and also retries only failed and changed variants, but walks the whole catalog.
+- A product whose job is already queued or running is skipped ("already queued"); re-running the script is safe.
+- Products deleted in Shopify (a lost `products/delete`): the job fails 5 times with `ProductNotReadyError`, the worker does not log it, the rows stay `syncFailed = true` and every run queues them again. Only the full sync removes such rows.
+- Statuses per shop: `enqueued`, `nothing_failed`, `not_found`, `inactive`, `sync_disabled`, `no_api_key`, `in_progress` (a full sync is running and retries the failed variants itself). The exit code is 1 if any shop is not `enqueued` or `nothing_failed`.
+- The script does not start a full sync or a market sync and does not change `ProductVariantSyncLog`. The result shows in the admin (count of failed products) as the jobs are processed; if it does not drop, Yespo rejected the variants again, see the worker logs.
 
 ### APP Inbox
 **Purpose:** Allows you to change the script initialization mode from or to [App Inbox](https://docs.esputnik.com/docs/app-inbox-setting-up)

@@ -188,12 +188,15 @@ test("does not store the language when there is nothing to send", async () => {
   assert.equal(updateShop.mock.callCount(), 0);
 });
 
-test("keeps the stored language", async () => {
+test("replaces a stored language that differs from the primary", async () => {
   defaultLanguageCode = "en";
 
   await run();
 
-  assert.equal(updateProductVariants.mock.calls[0].arguments[0].languageCode, "en");
-  assert.equal(getProductTranslations.mock.callCount(), 0);
-  assert.equal(updateShop.mock.callCount(), 0);
+  assert.equal(updateProductVariants.mock.calls[0].arguments[0].languageCode, "uk");
+  assert.deepEqual(getProductTranslations.mock.calls[0].arguments[0].locales, ["en"]);
+  assert.deepEqual(updateShop.mock.calls[0].arguments, [
+    SHOP,
+    { defaultLanguageCode: "uk", defaultCurrency: "UAH" },
+  ]);
 });

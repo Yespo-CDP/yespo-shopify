@@ -83,6 +83,11 @@ export default interface ProductVariantSyncRepository {
   countFailedByShop(shopId: number): Promise<number>;
 
   /**
+   * Distinct product GIDs of the shop that have at least one variant Yespo did not accept.
+   */
+  getFailedProductIdsByShop(shopId: number): Promise<string[]>;
+
+  /**
    * Unique Shopify products that have at least one successfully synced variant.
    */
   countSyncedProductsByShop(shopId: number): Promise<number>;

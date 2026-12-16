@@ -25,6 +25,7 @@
     "worker": "tsx ./app/worker/worker.ts",
     "migrate:tokens": "tsx ./app/scripts/migrate-tokens.ts",
     "seed:shop-keys": "tsx ./app/scripts/seed-shop-public-keys.ts",
+    "resync:failed-products": "tsx ./app/scripts/resync-failed-products.ts",
     "encrypt:api-keys": "tsx ./app/scripts/encrypt-api-keys.ts"
   },
   "type": "module",
