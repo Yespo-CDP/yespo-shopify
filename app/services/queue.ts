@@ -489,7 +489,7 @@ export function productWebhookJobId(
   return `product-webhook-${shopId}-${numericId}`;
 }
 
-function followUpJobId(jobId: string): string {
+export function followUpJobId(jobId: string): string {
   return jobId.endsWith("-next")
     ? jobId.slice(0, -"-next".length)
     : `${jobId}-next`;
