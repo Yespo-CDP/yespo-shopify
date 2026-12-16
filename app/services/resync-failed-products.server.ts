@@ -4,8 +4,12 @@ import {
   shopRepository,
 } from "~/repositories/repositories.server";
 import {
+  enqueueProductRetryJob,
   enqueueProductWebhookJob,
   followUpJobId,
+  ProductRetryQueue,
+  type ProductRetryJobData,
+  productRetryJobId,
   ProductWebhookQueue,
   productWebhookJobId,
 } from "~/services/queue";
@@ -124,4 +128,127 @@ export async function resyncFailedProducts(
   }
 
   return { shopUrl, status: "enqueued", productCount, alreadyQueued };
+}
+
+export type ScriptMode = "resync" | "retry";
+
+export interface ScriptArgs {
+  mode: ScriptMode;
+  /** Minimum pause between Shopify Admin requests (retry only). */
+  delayMs: number;
+  /** Resend variants Yespo already accepted too (retry only). */
+  includeSynced: boolean;
+  domains: string[];
+}
+
+const DEFAULT_DELAY_MS = 500;
+
+/**
+ * Parses the arguments of `resync:failed-products`:
+ * `[--mode=resync|retry] [--delay-ms=<int >= 0>] [--include-synced] domains...`.
+ * Other arguments are shop domains, comma-separated or separate.
+ * Throws on an unknown flag, an invalid value, or a retry flag in resync mode.
+ */
+export function parseScriptArgs(argv: string[]): ScriptArgs {
+  let mode: ScriptMode = "resync";
+  let delayMs: number | undefined;
+  let includeSynced: boolean | undefined;
+  const rest: string[] = [];
+
+  for (const arg of argv) {
+    if (!arg.startsWith("--")) {
+      rest.push(arg);
+    } else if (arg === "--mode=resync" || arg === "--mode=retry") {
+      mode = arg.slice("--mode=".length) as ScriptMode;
+    } else if (arg.startsWith("--delay-ms=")) {
+      const value = arg.slice("--delay-ms=".length);
+      if (!/^\d+$/.test(value)) throw new Error(`Invalid ${arg}`);
+      delayMs = Number(value);
+    } else if (arg === "--include-synced") {
+      includeSynced = true;
+    } else {
+      throw new Error(`Unknown argument ${arg}`);
+    }
+  }
+
+  if (mode === "resync" && (delayMs !== undefined || includeSynced)) {
+    throw new Error("--delay-ms and --include-synced need --mode=retry");
+  }
+
+  return {
+    mode,
+    delayMs: delayMs ?? DEFAULT_DELAY_MS,
+    includeSynced: includeSynced ?? false,
+    domains: parseShopDomains(rest.join(",")),
+  };
+}
+
+export type ProductRetryEnqueueStatus =
+  | "enqueued"
+  | "already_queued"
+  | "not_found"
+  | "inactive"
+  | "sync_disabled"
+  | "no_api_key"
+  | "in_progress";
+
+export interface ProductRetryEnqueueResult {
+  shopUrl?: string;
+  status: ProductRetryEnqueueStatus;
+  /** Product variant sync log update time, for "in_progress". */
+  logUpdatedAt?: Date | null;
+  /** For "already_queued": the parameters of the pending job, which are kept. */
+  queued?: { delayMs: number; includeSynced: boolean };
+}
+
+/**
+ * Queues the product retry of a shop (a full product sync run by the worker,
+ * see product-retry-handler.ts). The log is not changed here: the job sets it
+ * to IN_PROGRESS when it starts. Errors are not caught here.
+ *
+ * @param domain - Shop URL (xxx.myshopify.com) or the shop's primary domain.
+ */
+export async function queueProductRetry(
+  domain: string,
+  options: { delayMs: number; includeSynced: boolean },
+): Promise<ProductRetryEnqueueResult> {
+  const shop =
+    (await shopRepository.getShop(domain)) ??
+    (await shopRepository.getShopByDomain(domain));
+  if (!shop) return { status: "not_found" };
+
+  const shopUrl = shop.shopUrl;
+  if (shop.active !== true) return { shopUrl, status: "inactive" };
+  if (!shop.isProductVariantSyncEnabled) {
+    return { shopUrl, status: "sync_disabled" };
+  }
+  if (!shop.apiKey) return { shopUrl, status: "no_api_key" };
+
+  // Before the log check: a running retry job sets the log to IN_PROGRESS.
+  const job = await ProductRetryQueue.getJob(productRetryJobId(shop.id));
+  if (job && PENDING_STATES.has(await job.getState())) {
+    const data = job.data as ProductRetryJobData;
+    return {
+      shopUrl,
+      status: "already_queued",
+      queued: { delayMs: data.delayMs, includeSynced: data.includeSynced },
+    };
+  }
+
+  // Another sync (e.g. a data-sync after Enable) is running.
+  const log =
+    await productVariantSyncLogRepository.getProductVariantSyncLogByShop(
+      shopUrl,
+    );
+  if (log?.status === "IN_PROGRESS") {
+    return { shopUrl, status: "in_progress", logUpdatedAt: log.updatedAt };
+  }
+
+  await enqueueProductRetryJob({
+    shop: shopUrl,
+    shopId: shop.id,
+    delayMs: options.delayMs,
+    includeSynced: options.includeSynced,
+  });
+  return { shopUrl, status: "enqueued" };
 }

@@ -110,9 +110,15 @@ export default class ProductVariantSyncRepositoryImpl
     });
   }
 
-  async getVariantIdsByShop(shopId: number): Promise<string[]> {
+  async getVariantIdsByShop(
+    shopId: number,
+    createdBefore?: Date,
+  ): Promise<string[]> {
     const records = await this.database.productVariantSync.findMany({
-      where: { shopId },
+      where: {
+        shopId,
+        ...(createdBefore && { createdAt: { lt: createdBefore } }),
+      },
       select: { variantId: true },
     });
     return records.map((r) => r.variantId);

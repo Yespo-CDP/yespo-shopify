@@ -7,6 +7,8 @@ type Processor = (job: { data: unknown; [key: string]: unknown }) => Promise<unk
 
 const processors = new Map<string, Processor>();
 const concurrencies = new Map<string, number | undefined>();
+const maxStalledCounts = new Map<string, number | undefined>();
+const failedListeners = new Map<string, (...args: unknown[]) => void>();
 const statuses: Partial<Record<Kind, string>> = {};
 const errorWrites: Kind[] = [];
 let shopData: { id: number; apiKey: string; shopId?: string } | null = null;
@@ -36,12 +38,15 @@ mock.module("bullmq", {
       constructor(
         readonly name: string,
         processor: Processor,
-        opts: { concurrency?: number },
+        opts: { concurrency?: number; maxStalledCount?: number },
       ) {
         processors.set(name, processor);
         concurrencies.set(name, opts.concurrency);
+        maxStalledCounts.set(name, opts.maxStalledCount);
       }
-      on() {}
+      on(event: string, listener: (...args: unknown[]) => void) {
+        if (event === "failed") failedListeners.set(this.name, listener);
+      }
       close() {
         closedQueues.push(this.name);
         return closeDone;
@@ -64,6 +69,7 @@ mock.module("../../../app/services/queue", {
   namedExports: {
     DB_CLEANER_CRON_JOB_NAME: "db-cleaner-tick",
     MARKET_SYNC_CRON_JOB_NAME: "market-sync-tick",
+    PRODUCT_RETRY_QUEUE_NAME: "product-retry",
     PRODUCT_WEBHOOK_QUEUE_NAME: "product-webhook",
     SHOP_PUBLIC_KEY_QUEUE_NAME: "shop-public-key",
     WEBHOOK_EVENT_QUEUE_NAME: "webhook-events",
@@ -132,6 +138,15 @@ mock.module("../../../app/worker/handlers/product-sync-handler", {
 const marketSyncHandler = mock.fn<(...args: unknown[]) => Promise<void>>(async () => {});
 mock.module("../../../app/worker/handlers/market-sync-handler", {
   namedExports: { marketSyncHandler },
+});
+const productRetryHandler = mock.fn<
+  (data: unknown, options: { resumed: boolean }) => Promise<unknown>
+>(async () => ({ status: "complete" }));
+const onProductRetryJobFailed = mock.fn<(job: unknown, error: unknown) => Promise<void>>(
+  async () => {},
+);
+mock.module("../../../app/worker/handlers/product-retry-handler", {
+  namedExports: { productRetryHandler, onProductRetryJobFailed },
 });
 mock.module("../../../app/worker/handlers/product-webhook-handler", {
   namedExports: { productWebhookHandler: async () => {} },
@@ -220,11 +235,37 @@ test("MARKET_SYNC_MAX_CONCURRENT_SHOPS (10) limits only the data-sync-market wor
     "cron-jobs": 1,
     "data-sync": 10,
     "data-sync-market": 7,
+    "product-retry": 1,
     "product-webhook": 1,
     "shop-public-key": 5,
     "token-migration": 5,
     "webhook-events": 5,
   });
+});
+
+test("product-retry job: a job restarted after a stall is resumed; 3 stalls are allowed", async () => {
+  const data = { shop: "demo.myshopify.com", shopId: 1, delayMs: 500, includeSynced: false };
+
+  await processors.get("product-retry")!({ data, stalledCounter: 0 });
+  await processors.get("product-retry")!({ data, stalledCounter: 2 });
+
+  assert.deepEqual(
+    productRetryHandler.mock.calls.map((call) => call.arguments),
+    [
+      [data, { resumed: false }],
+      [data, { resumed: true }],
+    ],
+  );
+  assert.equal(maxStalledCounts.get("product-retry"), 3);
+});
+
+test("product-retry job: the failed event goes to onProductRetryJobFailed", () => {
+  const job = { data: { shopId: 1 } };
+  const error = new Error("job stalled more than allowable limit");
+
+  failedListeners.get("product-retry")!(job, error);
+
+  assert.deepEqual(onProductRetryJobFailed.mock.calls[0].arguments, [job, error]);
 });
 
 const runMarketSync = (job: { data: unknown; [key: string]: unknown }) =>
@@ -441,6 +482,7 @@ test("SIGTERM twice: every worker closed once, exit(0) once after close resolves
     "cron-jobs",
     "data-sync",
     "data-sync-market",
+    "product-retry",
     "product-webhook",
     "shop-public-key",
     "token-migration",

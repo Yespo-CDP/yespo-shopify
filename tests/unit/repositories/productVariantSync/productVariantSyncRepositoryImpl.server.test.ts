@@ -62,3 +62,24 @@ test("looks up variant syncs of one shop only", async () => {
     { where: { shopId: 7, variantId: { in: ["a", "b"] } } },
   ]);
 });
+
+test("variant ids of a shop: all rows, or only rows created before a time", async () => {
+  const { repository, productVariantSync } = createRepository();
+  const createdBefore = new Date("2026-12-01T00:00:00Z");
+
+  await repository.getVariantIdsByShop(7);
+  await repository.getVariantIdsByShop(7, createdBefore);
+
+  assert.deepEqual(
+    productVariantSync.findMany.mock.calls.map((call) => call.arguments),
+    [
+      [{ where: { shopId: 7 }, select: { variantId: true } }],
+      [
+        {
+          where: { shopId: 7, createdAt: { lt: createdBefore } },
+          select: { variantId: true },
+        },
+      ],
+    ],
+  );
+});

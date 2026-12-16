@@ -21,6 +21,10 @@ import { orderSyncHandler } from "./handlers/order-sync-handler";
 import { productSyncHandler } from "./handlers/product-sync-handler";
 import { marketSyncHandler } from "./handlers/market-sync-handler";
 import { productWebhookHandler } from "./handlers/product-webhook-handler";
+import {
+  onProductRetryJobFailed,
+  productRetryHandler,
+} from "./handlers/product-retry-handler";
 import { webhookEventHandler } from "./handlers/webhook-event-handler";
 import { createOfflineTokenManager } from "./services/offline-token-manager";
 import {
@@ -28,6 +32,8 @@ import {
   enqueueMarketSyncTaskForShopUrl,
   enqueueMarketSyncTasks,
   MARKET_SYNC_CRON_JOB_NAME,
+  PRODUCT_RETRY_QUEUE_NAME,
+  type ProductRetryJobData,
   PRODUCT_WEBHOOK_QUEUE_NAME,
   type ProductWebhookJobData,
   registerDbCleanerCron,
@@ -275,6 +281,29 @@ const productWebhookWorker = new Worker<ProductWebhookJobData>(
   },
 );
 
+// Product retry (resync:failed-products --mode=retry): one shop at a time per
+// worker process. A run cut by a deploy or a dyno restart (SIGKILL after 30 s)
+// stalls and is picked up again after the start; the handler goes on with what
+// is left. The 4th stall over the job's life fails it, see the "failed" listener.
+const productRetryWorker = new Worker<ProductRetryJobData>(
+  PRODUCT_RETRY_QUEUE_NAME,
+  async (job) => {
+    const result = await productRetryHandler(job.data, {
+      resumed: job.stalledCounter > 0,
+    });
+    console.log(`[product-retry] ${job.data.shop}: ${JSON.stringify(result)}`);
+  },
+  {
+    connection: bullmqConnection,
+    concurrency: 1,
+    maxStalledCount: 3,
+  },
+);
+productRetryWorker.on(
+  "failed",
+  (job, error) => void onProductRetryJobFailed(job, error),
+);
+
 const tokenMigrationWorker = new Worker<TokenMigrationJobData>(
   "token-migration",
   async (job) => {
@@ -358,6 +387,7 @@ const workers = [
   dataSyncWorker,
   marketSyncWorker,
   productWebhookWorker,
+  productRetryWorker,
   shopPublicKeyWorker,
   tokenMigrationWorker,
   webhookEventWorker,
