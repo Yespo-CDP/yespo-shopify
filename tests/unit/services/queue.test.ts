@@ -82,6 +82,7 @@ mock.module("../../../app/repositories/repositories.server", {
 
 const {
   enqueueMarketSyncTaskForShopUrl,
+  enqueueProductRetryJob,
   enqueueMarketSyncTasks,
   enqueueShopPublicKeys,
   enqueueTokenMigration,
@@ -378,4 +379,24 @@ test("token migration jobs: one request for all shops, deduplicated by shop", as
       },
     })),
   );
+});
+
+test("product retry job: own queue, one job per shop id, no retries, nothing kept after the run", async () => {
+  const data = { shop: SHOP, shopId: 7, delayMs: 500, includeSynced: false };
+
+  await enqueueProductRetryJob(data);
+
+  assert.deepEqual(added, [
+    {
+      queue: "product-retry",
+      name: "product-retry",
+      data,
+      opts: {
+        jobId: "product-retry-7",
+        attempts: 1,
+        removeOnComplete: true,
+        removeOnFail: true,
+      },
+    },
+  ]);
 });

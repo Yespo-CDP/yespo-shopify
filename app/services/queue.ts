@@ -53,6 +53,43 @@ export interface ProductWebhookJobData {
   productGid: string;
 }
 
+export const PRODUCT_RETRY_QUEUE_NAME = "product-retry";
+export const PRODUCT_RETRY_JOB_NAME = "product-retry";
+
+export const ProductRetryQueue = createQueue(PRODUCT_RETRY_QUEUE_NAME);
+
+/** A full product sync of one shop, queued by `resync:failed-products --mode=retry`. */
+export interface ProductRetryJobData {
+  /** shopUrl (xxx.myshopify.com). */
+  shop: string;
+  shopId: number;
+  /** Minimum pause between Shopify Admin requests. */
+  delayMs: number;
+  /** Resend variants Yespo already accepted too. */
+  includeSynced: boolean;
+}
+
+export function productRetryJobId(shopId: number): string {
+  return `product-retry-${shopId}`;
+}
+
+/**
+ * Enqueues the product retry of a shop. One job per shop: while one is pending
+ * or running, adding another does nothing. A finished job is removed, so the
+ * shop can be queued again; the worker logs the result. Not retried: a failed
+ * run ends with an ERROR log and the operator runs it again.
+ */
+export async function enqueueProductRetryJob(
+  data: ProductRetryJobData,
+): Promise<void> {
+  await ProductRetryQueue.add(PRODUCT_RETRY_JOB_NAME, data, {
+    jobId: productRetryJobId(data.shopId),
+    attempts: 1,
+    removeOnComplete: true,
+    removeOnFail: true,
+  });
+}
+
 export const WEBHOOK_EVENT_QUEUE_NAME = "webhook-events";
 
 export const WebhookEventQueue = createQueue(WEBHOOK_EVENT_QUEUE_NAME);
