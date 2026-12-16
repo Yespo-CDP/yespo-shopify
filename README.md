@@ -1,6 +1,8 @@
-# Yespo Shopify App
+# Yespo Shopify App: Email Marketing, Web Push & Pop-ups
 
-Shopify app for integration Yespo with Shopify.
+Yespo is a [Shopify app](https://yespo.io/shopify) that connects your store to the Yespo customer data platform (CDP). It syncs customers, orders and products, tracks shopper behavior and sets up web push notifications and pop-ups for omnichannel marketing automation: email, SMS, push notifications and App Inbox.
+
+[App overview](https://yespo.io/shopify) · [Installation guide](https://docs.yespo.io/docs/integrating-with-shopify)
 
 ### Purpose
 The app allows merchants to:
