@@ -294,14 +294,22 @@ test("the language is not stored when the request to Yespo throws", async () => 
   assert.equal(updateShop.mock.callCount(), 0);
 });
 
-test("a shop with a stored language keeps it", async () => {
+test("a stored language that differs from the primary is replaced by the primary", async () => {
   shopLocales = ukrainianShop;
 
   await run();
 
-  assert.equal(sentLanguageCode(), "en");
-  assert.deepEqual(translatedLocales(), ["pl"]);
-  assert.equal(updateShop.mock.callCount(), 0);
+  assert.equal(sentLanguageCode(), "uk");
+  assert.deepEqual(translatedLocales(), ["en", "pl"]);
+  assert.deepEqual(
+    updateShop.mock.calls.map((call) => call.arguments),
+    [
+      [
+        "demo.myshopify.com",
+        { defaultLanguageCode: "uk", defaultCurrency: "USD" },
+      ],
+    ],
+  );
 });
 
 test("failed shop locales: a new shop syncs in English without translations", async () => {

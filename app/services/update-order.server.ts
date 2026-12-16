@@ -12,7 +12,10 @@ import {
   readOrderCartToken,
 } from "~/services/resolve-order-market-id";
 import type { Order, OrderCreatePayload } from "~/@types/order";
-import { presentmentAmount } from "~/services/presentment-money";
+import {
+  lineItemNetUnitPrice,
+  presentmentAmount,
+} from "~/services/presentment-money";
 
 /**
  * Updates a order using the provided payload and API key.
@@ -51,7 +54,9 @@ import { presentmentAmount } from "~/services/presentment-money";
  *    - `lineItem.variant_id` → `externalItemId`
  *    - `lineItem.name` → `name`
  *    - `lineItem.quantity` → `quantity`
- *    - `lineItem.price` → `cost`
+ *    - `lineItem.price_set.presentment_money` minus the sum of
+ *      `lineItem.discount_allocations` divided by `quantity`
+ *      (unit price after all discounts) → `cost`
  *    - variant storefront URL → `url`
  *    - variant image, else product featured image → `imageUrl`
  * - `payload.admin_graphql_api_id` → `orderId` (for db sync log)
@@ -183,7 +188,7 @@ export const updateOrderService = async (
           externalItemId: variantId || lineItem.id.toString(),
           name: lineItem.name,
           quantity: lineItem.quantity,
-          cost: presentmentAmount(lineItem.price_set, lineItem.price),
+          cost: Number(lineItemNetUnitPrice(lineItem).amount),
           ...(link?.url ? { url: link.url } : {}),
           ...(link?.imageUrl ? { imageUrl: link.imageUrl } : {}),
         };

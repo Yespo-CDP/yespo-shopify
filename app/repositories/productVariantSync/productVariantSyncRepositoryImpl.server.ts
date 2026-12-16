@@ -152,6 +152,15 @@ export default class ProductVariantSyncRepositoryImpl
     });
   }
 
+  async getFailedProductIdsByShop(shopId: number): Promise<string[]> {
+    const rows = await this.database.productVariantSync.findMany({
+      where: { shopId, syncFailed: true },
+      distinct: ["productId"],
+      select: { productId: true },
+    });
+    return rows.map((row) => row.productId);
+  }
+
   async countSyncedProductsByShop(shopId: number): Promise<number> {
     const rows = await this.database.$queryRaw<Array<{ count: number }>>`
       SELECT CAST(COUNT(DISTINCT "productId") AS INTEGER) AS count

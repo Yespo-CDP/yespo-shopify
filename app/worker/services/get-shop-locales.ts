@@ -49,7 +49,7 @@ export const getShopLanguages = async ({
       throw new Error("no primary locale in the response");
     }
 
-    const languageCode = storedLanguageCode || primary.locale;
+    const languageCode = primary.locale || storedLanguageCode || "en";
     const secondaryLocales = locales
       .filter((l) => l.published && !l.primary && l.locale !== languageCode)
       .map((l) => l.locale);

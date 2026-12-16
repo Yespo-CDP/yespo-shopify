@@ -1,6 +1,8 @@
-# Yespo Shopify App
+# Yespo Shopify App: Email Marketing, Web Push & Pop-ups
 
-Shopify app for integration Yespo with Shopify.
+Yespo is a [Shopify app](https://yespo.io/shopify) that connects your store to the Yespo customer data platform (CDP). It syncs customers, orders and products, tracks shopper behavior and sets up web push notifications and pop-ups for omnichannel marketing automation: email, SMS, push notifications and App Inbox.
+
+[App overview](https://yespo.io/shopify) · [Installation guide](https://docs.yespo.io/docs/integrating-with-shopify)
 
 ### Purpose
 The app allows merchants to:
@@ -286,6 +288,8 @@ A Shopify error on any page of orders or line items (GraphQL `errors`, a partial
   
 Money fields use the buyer currency (`presentmentMoney` / `presentment_currency`), which is the market currency when the order was placed on a market other than the shop currency. If Shopify does not send presentment money, the mapper falls back to shop money (`shopMoney` / `currencyCode`, or the REST shop-currency scalars). The same rule applies to the `orders/updated` webhook (`*_set.presentment_money`) and to the historical GraphQL sync.
 
+Item `cost` is the unit price after all discounts: line, automatic, order-level and discount-code discounts allocated to the line (shipping discounts are not included). The historical sync reads it from `discountedUnitPriceAfterAllDiscountsSet`, which Shopify calls approximate. The webhook computes it as `price_set.presentment_money.amount` minus the sum of `discount_allocations[].amount_set.presentment_money.amount` divided by the line's original `quantity`. The result is rounded half up to the decimal places of Shopify's amounts (this assumes Shopify REST sends amounts with the currency's precision), so `cost × quantity` can differ from the line total by up to half a minor unit per item. Without a presentment price the same formula uses shop money. When a discount amount is missing or invalid, or `quantity` is not a positive integer, the price without discounts is sent in the same currency and a warning is logged.
+
 #### Field Mapping [Shopify Order](https://shopify.dev/docs/api/admin-graphql/latest/queries/orders) →  [Yespo Order](https://docs.esputnik.com/reference/ordersbulkinsert-1):
 - `order.id` → `externalOrderId`
 - `order.customer.id` → `externalCustomerId`
@@ -306,7 +310,7 @@ Money fields use the buyer currency (`presentmentMoney` / `presentment_currency`
   - `lineItem.variant.id` (numeric), or the numeric `lineItem.id` when the line has no variant → `externalItemId`
   - `lineItem.name` → `name`
   - `lineItem.quantity` → `quantity`
-  - `lineItem.originalUnitPriceSet.presentmentMoney.amount` → `cost`
+  - `lineItem.discountedUnitPriceAfterAllDiscountsSet.presentmentMoney.amount` (unit price after all discounts) → `cost`
   - product `onlineStoreUrl` (fallback `https://{domain}/products/{handle}`) with `?variant=<id>` → `url` (sent only when known)
   - `variant.image.url` (fallback `product.featuredImage.url`) → `imageUrl` (sent only when known)
 
@@ -437,7 +441,7 @@ After the merchant grants `read_products`, `read_publications`, `read_translatio
 
 4. **Bulk sending to Yespo**
 
-   * Variants are grouped and sent to Yespo in **chunks of 500** using [Products](https://docs.yespo.io/reference/createorupdateproducts) (`POST /v1/products`).
+   * Variants are grouped and sent to Yespo in **chunks of 500** using [Products](https://docs.yespo.io/reference/addproducts) (`POST /v1/products`).
    * Envelope is `{ languageCode, products }`. `languageCode` is the stored `Shop.defaultLanguageCode`; when it is empty — the Shopify primary locale, or `en` if Shopify does not return it. If the locales cannot be read, products are sent without translations. The language is stored after the first request Yespo accepts, so a later change of the Shopify primary locale does not change it. It is reset when the Yespo account is disconnected or the app is uninstalled. Do **not** send `siteId` or `languageChanged` (the site is resolved from the API key).
    * HTTP `207` partial success is treated as OK; items with `status: "rejected"` increment `failedCount` (e.g. `INVALID_URL` when `imageUrl` is empty).
 
@@ -457,7 +461,7 @@ A Shopify error on any page of products or variants (GraphQL `errors`, a partial
 
 ---
 
-#### Field Mapping [Shopify Product / ProductVariant](https://shopify.dev/docs/api/admin-graphql/latest/queries/products) →  [Yespo Product](https://docs.yespo.io/reference/createorupdateproducts):
+#### Field Mapping [Shopify Product / ProductVariant](https://shopify.dev/docs/api/admin-graphql/latest/queries/products) →  [Yespo Product](https://docs.yespo.io/reference/addproducts):
 - `variant.id` (numeric) → `productId`
 - `product.id` (numeric) → `itemGroupId`
 - `variant.updatedAt` (webhook: `variant.updated_at`) is converted to RFC3339 UTC (`…Z`) before sending as `updatedDate`. Shopify REST offsets like `-04:00` are rejected by Yespo (`INVALID_SOURCE_UPDATED_AT`).
@@ -550,7 +554,7 @@ The webhook route only enqueues a BullMQ job (`product-webhooks`) and returns `2
 
 #### Yespo API methods:
 
-- [POST /v1/products](https://docs.yespo.io/reference/createorupdateproducts) – creates or updates products.
+- [POST /v1/products](https://docs.yespo.io/reference/addproducts) – creates or updates products.
 - [DELETE /v1/products](https://docs.yespo.io/reference/deleteproducts) – removes products.
 
 ### Market Sync (Shopify → Yespo)
@@ -606,7 +610,7 @@ When sync is enabled:
 
 4. **Mapping & bulk sending to Yespo**
 
-   * Staged rows are read in pages of **1,000** (`STAGING_PAGE_SIZE`), so a batch is never loaded into memory at once. They are mapped to market product items (`price`, `currency`, `isInStock`, `oldPrice`, `urls`), unchanged items are skipped via a content-hash comparison, and the rest are grouped by `marketId` (country code) and sent in **chunks of 500** (`API_CHUNK_SIZE`) using [Markets](https://docs.yespo.io/reference/setmarkets) (`POST /v1/markets`). Items are buffered per country across pages, so each market gets the same request bodies as with a single read (the order of requests across markets may differ). Envelope is `{ markets }` — do **not** send `siteId` (the site is resolved from the API key).
+   * Staged rows are read in pages of **1,000** (`STAGING_PAGE_SIZE`), so a batch is never loaded into memory at once. They are mapped to market product items (`price`, `currency`, `isInStock`, `oldPrice`, `urls`), unchanged items are skipped via a content-hash comparison, and the rest are grouped by `marketId` (country code) and sent in **chunks of 500** (`API_CHUNK_SIZE`) using [Markets](https://docs.yespo.io/reference/addmarkets) (`POST /v1/markets`). Items are buffered per country across pages, so each market gets the same request bodies as with a single read (the order of requests across markets may differ). Envelope is `{ markets }` — do **not** send `siteId` (the site is resolved from the API key).
    * After a country's bulk succeeds, `MarketSync` rows for that country whose variant was not in the staging set are marked `isInStock: 0` and the accepted local rows are deleted, except rows created after that bulk started (a product webhook may add a variant the bulk does not have yet). This is how a product removed from the catalog leaves that market's recommendations. A failed bulk does not run this pass.
    * After each batch the per-country log is updated and the batch's staged rows are removed from `TmpMarketSync`, also when the batch fails. Rows left by a crashed or killed worker are deleted by the daily DB cleaner (see below).
 
@@ -620,7 +624,7 @@ If the market configuration cannot be read from Shopify (GraphQL `errors`), the 
 
 ---
 
-#### Field Mapping [Shopify Product / ProductVariant](https://shopify.dev/docs/api/admin-graphql/latest/queries/products) →  [Yespo Market Product](https://docs.yespo.io/reference/setmarkets):
+#### Field Mapping [Shopify Product / ProductVariant](https://shopify.dev/docs/api/admin-graphql/latest/queries/products) →  [Yespo Market Product](https://docs.yespo.io/reference/addmarkets):
 - `variant.id` (numeric) → `productId`
 - `variant.updatedAt` → `updatedDate` (RFC3339 UTC)
 - country code → `marketId` (normalized to lowercase at the API boundary)
@@ -698,7 +702,7 @@ After a `products/create` or `products/update` webhook is processed (when market
 
 #### Yespo API methods:
 
-- [POST /v1/markets](https://docs.yespo.io/reference/setmarkets) – sets market-specific prices, stock and URLs.
+- [POST /v1/markets](https://docs.yespo.io/reference/addmarkets) – sets market-specific prices, stock and URLs.
 
 ### Web Tracking
 **Purpose:** Allows you to track events within your site.
@@ -744,7 +748,7 @@ Backend events are sent only while web tracking is enabled (`isWebTrackingEnable
 - **StatusCart** - [StatusCart event](https://docs.yespo.io/docs/how-transfer-website-behavior-data-through-rest-api#statuscart) 
 occurs when CARTS_UPDATE webhook  is triggered and sends payload with cart data. The `carts/update` webhook is not market-aware: `price_set.presentment_money` can arrive in the shop currency even when the buyer sees another market currency. So `price` and `price_currency_code` are the variant's market price from the Admin API (`contextualPricing(context: { country })`, country = the cart's `marketId`, see `getMarketVariantPrices`) whenever its currency differs from the webhook's `presentment_money`. The per-unit `discount` is then the webhook's shop-currency discount scaled by market price / shop price (an approximation: it does not reflect per-market discount rules). When the webhook already carries the market currency, or the market price cannot be read (`marketId` is not a country code, Shopify API error), the values come from `price_set.presentment_money`, falling back to `item.price` and `price_set.shop_money`. Line building lives in `buildStatusCartProducts` (`app/services/build-status-cart-products.ts`).
 - **PurchasedItems** - [PurchasedItems event](https://docs.yespo.io/docs/how-transfer-website-behavior-data-through-rest-api#purchaseditems)
-occurs when ORDERS_CREATE webhook is triggered  and sends payload with purchased products data. `productKey` is the line's `variant_id`, or the line item `id` when the line has no variant. `unit_price` and `price_currency_code` come from each line's `price_set.presentment_money`. If that set is missing, `unit_price` falls back to `item.price` and the currency falls back to `presentment_currency`, then `currency`.
+occurs when ORDERS_CREATE webhook is triggered  and sends payload with purchased products data. `productKey` is the line's `variant_id`, or the line item `id` when the line has no variant. `unit_price` is the same unit price after all discounts as the order item `cost` (see Orders above): `price_set.presentment_money.amount` minus the line's `discount_allocations` in the same currency, divided by the original `quantity`. `price_currency_code` is the currency of that amount. If the line has no presentment price, the shop-currency price (`price_set.shop_money`, then `item.price`) and discounts are used, with the shop currency code (then `currency`). When a discount amount is missing or invalid, or `quantity` is not a positive integer, the price without discounts is sent in the same currency and a warning is logged.
 
 Cart-to-session mappings (`EventData`: `cartToken` + Yespo cookie `sc`) expire after 14 days. A daily BullMQ repeatable job (`cron-jobs` → `db-cleaner-tick`, `DB_CLEANER_CRON_PATTERN = "0 0 * * *"` UTC) deletes rows whose `ttl` is in the past. The same job also deletes `TmpMarketSync` staging rows older than `TMP_MARKET_SYNC_TTL_MS` (24 h), left by a market sync whose worker crashed or was killed. The scheduler is registered on worker startup via `registerDbCleanerCron()`. Requires the `worker` process and Redis.
 
@@ -762,6 +766,22 @@ Cart-to-session mappings (`EventData`: `cartToken` + Yespo cookie `sc`) expire a
 The same `signedData` and `signature` are sent by `yespoAppAuthCallback` to `POST /public/app-inbox/get-token` (see [APP Inbox](#app-inbox)).
 
 The key is written on install and sign-in (`afterAuth`) and cleared in the database on uninstall. `npm run seed:shop-keys` enqueues a job per active shop without a key (queue `shop-public-key`, processed by the `worker`); the Heroku web process runs it on every start. The web process and the worker must use the same `SHOP_ENCRYPTION_KEY`. When the value changes, a shop gets a new key at its next `afterAuth`. The seeding takes only shops without a key, so on its own it does not update existing keys. To rotate all shops at once, set the new value on both, set `publicApiKey = null` for all shops and then run the seeding; until then the carts of these shops are saved without the customer. After a shop's key changes, its storefront pages opened earlier get 400 until they are reloaded.
+
+#### Re-syncing failed products
+
+`npm run resync:failed-products` re-sends to Yespo the products of the listed shops that have at least one variant Yespo did not accept (`ProductVariantSync.syncFailed = true`). Each such product is queued like a `products/update` webhook. On Heroku:
+
+```bash
+heroku run "npm run resync:failed-products -- a.myshopify.com,b.com" -a <app>
+```
+
+- Enter a shop as `xxx.myshopify.com` or exactly as its primary domain, comma-separated.
+- The `worker` dyno processes the jobs in the `product-webhooks` queue, one job at a time for all shops (on purpose, see `worker.ts`). Each product costs about 6–9 Shopify GraphQL requests and a Yespo request; the re-sync jobs leave the delay together, and live product webhooks of **all** shops wait behind them. The script prints the product count of each shop before queueing; pass shops in small batches.
+- For large volumes, use the full sync of the shop instead ("Disable → Enable" in the admin): it runs in the separate `data-sync` queue and also retries only failed and changed variants, but walks the whole catalog.
+- A product whose job is already queued or running is skipped ("already queued"); re-running the script is safe.
+- Products deleted in Shopify (a lost `products/delete`): the job fails 5 times with `ProductNotReadyError`, the worker does not log it, the rows stay `syncFailed = true` and every run queues them again. Only the full sync removes such rows.
+- Statuses per shop: `enqueued`, `nothing_failed`, `not_found`, `inactive`, `sync_disabled`, `no_api_key`, `in_progress` (a full sync is running and retries the failed variants itself). The exit code is 1 if any shop is not `enqueued` or `nothing_failed`.
+- The script does not start a full sync or a market sync and does not change `ProductVariantSyncLog`. The result shows in the admin (count of failed products) as the jobs are processed; if it does not drop, Yespo rejected the variants again, see the worker logs.
 
 ### APP Inbox
 **Purpose:** Allows you to change the script initialization mode from or to [App Inbox](https://docs.esputnik.com/docs/app-inbox-setting-up)
@@ -949,7 +969,7 @@ Configuration files in this repository:
 - `shopify.app.yespo-staging.toml` – staging app.
 - `shopify.app.*-dev.toml` – local development apps. Only this name pattern is ignored by git (`.gitignore`); create your own with `npm run config:link` and give it a name ending in `-dev`.
 
-`npm run config:use -- <config-name>` (`shopify app config use`) makes a file the default for Shopify CLI commands, for example `npm run config:use -- yespo-staging`. `npm run dev` and `npm run deploy` use that default; to use another file for one command, pass it explicitly, for example `npm run deploy -- --config <config-name>`. Keep `[webhooks]` (including `api_version`) and `[access_scopes]` identical in every file. Only the app identity, URLs and dev settings (`[build]`) differ between them.
+`npm run config:use -- <config-name>` (`shopify app config use`) makes a file the default for Shopify CLI commands, for example `npm run config:use -- yespo-staging`. `npm run dev` and `npm run deploy` use that default; to use another file for one command, pass it explicitly, for example `npm run deploy -- --config <config-name>`. Keep `[webhooks]` (including `api_version`) and `[access_scopes]` identical in every file. Only the app identity, URLs and dev settings (`[build]`) differ between them. In `[network_access]` the app proxy, Yespo and Google Fonts entries are identical in every file, and the first entry (the backend) matches the `application_url` of its own file (see [Network access](#network-access)).
 
 The app requires the following access scopes (`scopes` in `[access_scopes]`; the `SCOPES` environment variable must have the same value):
 - `read_customers`
@@ -999,6 +1019,11 @@ App proxy is used for web push notifications.
 - Subpath prefix: `apps`
 - Subpath: `yespo-proxy`
 - Proxy URL: `https://push.yespo.tech/`
+
+#### Network access:
+Shopify requires apps that run on the online store to declare the external servers the storefront calls ([Declare your app's network access](https://shopify.dev/docs/apps/build/security/storefront/declare-network-access)). Each `shopify.app*.toml` has a `[network_access]` section whose `allowed_sources` lists the app backend of that environment (the `application_url` host, used by `/public/event-data` and `/public/app-inbox/get-token`), the app proxy host `https://push.yespo.tech`, `https://*.yespo.io` and `https://*.esputnik.com` (Yespo SDK, Web Push and forms), and Google Fonts (`https://fonts.googleapis.com`, `https://fonts.gstatic.com`) for Yespo forms.
+
+If the staging or production backend domain changes or Yespo starts using hosts outside these domains, update `allowed_sources`, deploy the configuration (`npm run deploy`, or `npm run deploy -- --config yespo-staging` for staging, see [Deployment of Theme Extension & .toml Configuration](#deployment-of-theme-extension--toml-configuration)) and release the new version: the declaration only takes effect with a released version. A new `*-dev.toml` created with `npm run config:link` has no `[network_access]` section, so copy it from another file and set the first entry to your tunnel host. `npm run dev` applies the dev config to the dev store automatically, and with `automatically_update_urls_on_dev = true` it updates `application_url` when the tunnel changes but not `allowed_sources`, so update the backend entry by hand.
 
 ### Supported Languages
 The UI language follows the Shopify Admin locale. If the locale is not supported, the app falls back to `en`.
