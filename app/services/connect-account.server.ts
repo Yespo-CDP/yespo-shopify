@@ -4,10 +4,13 @@ import deleteMetafields from "~/shopify/mutations/delete-metafields.server";
 import {sendLogEvent} from "~/api/send-log-event";
 import {EVENT_MESSAGES} from "~/config/constants";
 import afterAuth from "~/services/afterAuth.server";
+import getShop from "~/shopify/queries/get-shop.server";
 
 /**
  * Connects an account by verifying the API key, updating the shop record,
  * and deleting existing Yespo-related metafields from the Shopify store.
+ * Before that, the stored primary domain is refreshed from Shopify
+ * (a domain held by another shop row is freed first, as in `afterAuth`).
  *
  * @param {Object} params - The parameters object.
  * @param {any} params.session - The current session object containing shop info.
@@ -46,6 +49,17 @@ export const connectAccountService = async ({
   if (!shop) {
     await afterAuth({ session, admin });
     shop = await shopRepository.getShop(session.shop);
+  } else {
+    // The stored domain can be stale (reinstall, missed shop/update): take it from Shopify.
+    const domain = (await getShop({ admin }))?.primaryDomain?.host;
+    if (domain && domain !== shop.domain) {
+      // A domain moved from another shop: give that row its own shopUrl back.
+      const holder = await shopRepository.getShopByDomain(domain);
+      if (holder && holder.shopUrl !== session.shop) {
+        await shopRepository.updateShop(holder.shopUrl, { domain: holder.shopUrl });
+      }
+      shop = await shopRepository.updateShop(session.shop, { domain });
+    }
   }
   const logDomain = shop?.domain || session.shop;
   const accountInfo = await getAccountInfo({ apiKey, domain: logDomain });

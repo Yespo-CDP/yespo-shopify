@@ -25,7 +25,7 @@ Each shop stores two domains:
 - `shopUrl` — the permanent `*.myshopify.com` host (`myshopifyDomain`). Shopify sessions, webhooks, the Admin API, and background jobs use this host to identify the shop.
 - `domain` — the public storefront host (`primaryDomain.host`), the address a customer sees in the browser. For a shop with a custom domain this is that domain (for example `micronutrition.com.ua`). When no custom domain is set, it is the same `*.myshopify.com` host.
 
-`domain` is written when the app is installed or the merchant signs in again (`afterAuth`), and on every `shop/update` webhook (`/webhooks/app/shop_update`, the payload `domain`). If another shop row already holds that host, that row's `domain` is reset to its own `shopUrl` first. `app/uninstalled` resets `domain` to the shop's `*.myshopify.com` host.
+`domain` is written when the app is installed or the merchant signs in again (`afterAuth`), and on every `shop/update` webhook (`/webhooks/app/shop_update`, the payload `domain`). If another shop row already holds that host, that row's `domain` is reset to its own `shopUrl` first. Connecting the Yespo API key reads `primaryDomain.host` again and saves it by the same rule. `app/uninstalled` keeps `domain`.
 
 Where each host is sent:
 
@@ -1043,7 +1043,7 @@ Shopify webhooks (API version: 2026-04, `api_version` in `[webhooks]`) used by t
 | **customers/create**       | Triggered when a new customer account is created in the store.                | `/webhooks/app/customers`     |
 | **customers/update**       | Triggered when an existing customer’s data is updated.                        | `/webhooks/app/customers`     |
 | **app/scopes_update**      | Triggered when the app's permission scopes are updated by the merchant.       | `/webhooks/app/scopes_update` |
-| **app/uninstalled**        | Triggered when a merchant uninstalls the app. Revokes the Yespo access token, marks the shop inactive, clears its API key, event data key (`publicApiKey`), sync flags, web tracking flag, `siteId`, `orgId` and stored product language, resets `domain` to the `*.myshopify.com` host, and deletes local sync rows, sync logs and sessions. Data in Yespo is kept. | `/webhooks/app/uninstalled`   |
+| **app/uninstalled**        | Triggered when a merchant uninstalls the app. Revokes the Yespo access token, marks the shop inactive, clears its API key, event data key (`publicApiKey`), sync flags, web tracking flag, `siteId`, `orgId` and stored product language, and deletes local sync rows, sync logs and sessions. Data in Yespo is kept. | `/webhooks/app/uninstalled`   |
 | **shop/update**            | Triggered when shop details change. Updates the stored shop email, name and `domain` (see [Store domains](#store-domains)). | `/webhooks/app/shop_update`   |
 | **orders/create**          | Triggered when an order is created.                                           | `/webhook/app/orders`         |
 | **orders/updated**         | Triggered when an existing order’s data is updated.                           | `/webhook/app/orders`         |
