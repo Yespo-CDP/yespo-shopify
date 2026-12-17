@@ -89,16 +89,18 @@ mock.module("../../../../app/services/refresh-product-variant-sync-log.server", 
     refreshProductVariantSyncLog: async () => {},
   },
 });
+const updateMarketFromWebhook = mock.fn<
+  (args: { tokenManager?: unknown }) => Promise<void>
+>(async () => {});
 mock.module("../../../../app/services/update-market-from-webhook.server", {
-  namedExports: { updateMarketFromWebhook: async () => {} },
+  namedExports: { updateMarketFromWebhook },
 });
 mock.module("../../../../app/worker/services/create-client", {
   namedExports: { createClient: () => ({ request }) },
 });
+const tokenManager = { getAccessToken: async () => "token" };
 mock.module("../../../../app/worker/services/offline-token-manager", {
-  namedExports: {
-    createOfflineTokenManager: () => ({ getAccessToken: async () => "token" }),
-  },
+  namedExports: { createOfflineTokenManager: () => tokenManager },
 });
 mock.module("../../../../app/worker/services/create-product-variant-payload", {
   namedExports: {
@@ -145,6 +147,17 @@ beforeEach(() => {
   updateShop.mock.resetCalls();
   updateProductVariants.mock.resetCalls();
   getProductTranslations.mock.resetCalls();
+  updateMarketFromWebhook.mock.resetCalls();
+});
+
+test("passes the job's token manager to the market update", async () => {
+  await run();
+
+  assert.equal(updateMarketFromWebhook.mock.callCount(), 1);
+  assert.equal(
+    updateMarketFromWebhook.mock.calls[0].arguments[0].tokenManager,
+    tokenManager,
+  );
 });
 
 for (const stored of [null, ""]) {

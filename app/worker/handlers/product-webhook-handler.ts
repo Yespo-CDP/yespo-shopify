@@ -249,6 +249,7 @@ async function syncProductFromAdmin(
       siteId: shopData.siteId ?? "",
       domain: shopData.domain || data.shop,
       orgId: shopData.orgId,
+      tokenManager,
     });
   } finally {
     await refreshProductVariantSyncLog(shopData.id);
