@@ -16,12 +16,13 @@ import {
  * - `retry`: queues one full product sync per shop ("product-retry" queue),
  *   the same sync as enabling it, with a pause between Shopify Admin requests
  *   (`--delay-ms`, default 500). Variants Yespo already accepted are skipped
- *   unless `--include-synced`.
+ *   unless `--include-synced`; variants Yespo rejected 3 times
+ *   (ProductVariantSync.retriesCount) are skipped unless `--include-exhausted`.
  *
- * Usage: npm run resync:failed-products -- [--mode=resync|retry] [--delay-ms=500] [--include-synced] shop-a.myshopify.com,shop-b.com
+ * Usage: npm run resync:failed-products -- [--mode=resync|retry] [--delay-ms=500] [--include-synced] [--include-exhausted] shop-a.myshopify.com,shop-b.com
  */
 const USAGE =
-  "Usage: npm run resync:failed-products -- [--mode=resync|retry] [--delay-ms=500] [--include-synced] shop-a.myshopify.com,shop-b.com";
+  "Usage: npm run resync:failed-products -- [--mode=resync|retry] [--delay-ms=500] [--include-synced] [--include-exhausted] shop-a.myshopify.com,shop-b.com";
 
 // Without Redis the queue waits forever (maxRetriesPerRequest: null), so give up.
 setTimeout(() => {
@@ -53,7 +54,7 @@ if (args.mode === "retry") {
       const result = await queueProductRetry(domain, args);
       let line = `${domain}${result.shopUrl ? ` (${result.shopUrl})` : ""}: ${result.status}`;
       if (result.queued) {
-        line += `, kept the queued job's --delay-ms=${result.queued.delayMs}${result.queued.includeSynced ? " --include-synced" : ""}`;
+        line += `, kept the queued job's --delay-ms=${result.queued.delayMs}${result.queued.includeSynced ? " --include-synced" : ""}${result.queued.includeExhausted ? " --include-exhausted" : ""}`;
       }
       if (result.status === "in_progress") {
         line += `, log updated ${result.logUpdatedAt?.toISOString() ?? "never"}`;

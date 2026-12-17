@@ -108,7 +108,6 @@ test("without a session: revokes the key, cleans up in one transaction, then del
           siteId: null,
           orgId: null,
           defaultLanguageCode: null,
-          domain: SHOP,
         },
       },
     },

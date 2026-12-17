@@ -13,13 +13,14 @@ import {
   type MarketProductItem,
 } from "~/api/update-market-products";
 import { sendLogEvent } from "~/api/send-log-event";
-import { EVENT_MESSAGES } from "~/config/constants";
+import { EVENT_MESSAGES, SYNC_MIN_REQUEST_INTERVAL_MS } from "~/config/constants";
 import {
   runBulkQuery,
   waitForBulkOperation,
 } from "../services/bulk-operation.server";
 import { computeContentHash } from "../services/compute-content-hash";
 import { createClient } from "../services/create-client";
+import { withRequestPacing } from "../services/shopify-request-pacing";
 import type { OfflineTokenManager } from "../services/offline-token-manager";
 import { fetchShopMarketsConfig } from "../services/fetch-shop-markets-config";
 import { selectMarketsForSync } from "../services/select-markets-for-sync";
@@ -221,7 +222,10 @@ export const marketSyncHandler = async (
   const logDomain = shopData.domain || shop;
   const marketSyncEnabled = Boolean(shopData.isMarketSyncEnabled);
 
-  const client = createClient({ shop, accessToken, tokenManager });
+  const client = withRequestPacing(
+    createClient({ shop, accessToken, tokenManager }),
+    { minIntervalMs: SYNC_MIN_REQUEST_INTERVAL_MS },
+  );
   let marketsConfig: ShopMarketsConfig = {
     markets: [],
     countries: [],

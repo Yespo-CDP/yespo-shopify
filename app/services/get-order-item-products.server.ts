@@ -73,6 +73,11 @@ export async function getOrderItemProducts({
         ids: batch.map((id) => `gid://shopify/ProductVariant/${id}`),
       },
     });
+    if (response.errors) {
+      throw new Error(
+        `Failed to read order item variants for ${shopUrl}: ${JSON.stringify(response.errors)}`,
+      );
+    }
 
     const nodes = (response?.data as { nodes?: Array<VariantNode | null> })
       ?.nodes;

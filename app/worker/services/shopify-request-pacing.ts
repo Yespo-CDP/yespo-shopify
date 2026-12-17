@@ -47,9 +47,12 @@ function readThrottleStatus(extensions: unknown): ThrottleStatus | null {
  * Returns a client whose `request` waits before every request: at least
  * `minIntervalMs` after the previous one ended, and until the shop's bucket
  * (from the last response's `extensions.cost.throttleStatus`) is expected to
- * hold `reservePoints`. Responses and errors pass through unchanged.
- * `fetch` and `requestStream` are not paced (the product sync does not use them).
+ * hold `reservePoints`. The first request of a client never waits.
+ * Responses and errors pass through unchanged.
+ * `fetch` and `requestStream` are not paced (the syncs do not use them).
  * Requests are not serialized: the caller is expected to make them one by one.
+ * Used by product retry and by the customer, order, product and market syncs;
+ * webhook jobs are not paced.
  *
  * @example
  * const client = withRequestPacing(

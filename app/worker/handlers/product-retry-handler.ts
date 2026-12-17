@@ -2,6 +2,7 @@ import type { GraphQLClient } from "@shopify/graphql-client";
 import type { Job } from "bullmq";
 
 import type { ProductVariant } from "~/@types/productVariant";
+import type { ProductVariantSync } from "~/@types/productVariantSync";
 import type { ShopMarketsConfig } from "~/@types/shopMarketsConfig";
 import {
   shopRepository,
@@ -17,6 +18,7 @@ import { createOfflineTokenManager } from "../services/offline-token-manager";
 import { withRequestPacing } from "../services/shopify-request-pacing";
 import { getProducts } from "../services/get-products";
 import { getProductVariantsCount } from "../services/get-product-variants-count";
+import { getMissingVariantIds } from "../services/get-missing-variant-ids";
 import { fetchAllProductVariants } from "../services/get-product-variants";
 import { createProductVariantPayload } from "../services/create-product-variant-payload";
 import { yespoProductAction } from "../services/yespo-product-action";
@@ -28,7 +30,11 @@ import {
   type ProductTranslationsResult,
 } from "../services/get-product-translations";
 import { sendLogEvent } from "~/api/send-log-event";
-import { EVENT_MESSAGES } from "~/config/constants";
+import {
+  EVENT_MESSAGES,
+  PRODUCT_RETRY_STALE_LOG_MS,
+  PRODUCT_SYNC_MAX_RETRIES,
+} from "~/config/constants";
 import { markProductVariantSyncResults } from "~/services/refresh-product-variant-sync-log.server";
 
 const PRODUCTS_CHUNK_SIZE = 50;
@@ -51,6 +57,11 @@ export interface ProductRetryResult {
   syncedCount?: number;
   failedCount?: number;
   skippedCount?: number;
+  /**
+   * Failed variants not sent because they used up PRODUCT_SYNC_MAX_RETRIES;
+   * also counted in `failedCount`.
+   */
+  exhaustedCount?: number;
   /** Orphaned variants Yespo accepted to delete. */
   deletedCount?: number;
   errorMessage?: string;
@@ -80,9 +91,10 @@ export async function markProductRetryLogAsError(shopId: number) {
 }
 
 /**
- * `failed` listener of the product-retry worker: also covers a job that
- * stalled more than `maxStalledCount` times, whose processor never runs again.
- * Never throws.
+ * `failed` listener of the product-retry worker (a job whose processor threw).
+ * A job that stalled more than `maxStalledCount` times does not reach it: BullMQ
+ * fails it in Redis and the Worker emits only `stalled`, so its IN_PROGRESS log
+ * waits for PRODUCT_RETRY_STALE_LOG_MS. Never throws.
  */
 export async function onProductRetryJobFailed(
   job: Job<ProductRetryJobData> | undefined,
@@ -101,7 +113,9 @@ export async function onProductRetryJobFailed(
  * PRODUCT_SYNC_ENABLED event and changes to the shop's flags. Shopify Admin
  * requests are paced (`withRequestPacing`, `data.delayMs`). By default a
  * variant is sent only when it has no ProductVariantSync row or the row is
- * failed; `data.includeSynced` sends every variant.
+ * failed with `retriesCount` below PRODUCT_SYNC_MAX_RETRIES; a Yespo rejection
+ * adds 1 to it. `data.includeExhausted` also sends failed rows at the limit;
+ * `data.includeSynced` sends every variant.
  *
  * @param data - The job data.
  * @param options.resumed - The job was restarted after the worker stopped
@@ -133,12 +147,21 @@ export async function productRetryHandler(
     if (!shop.apiKey) return await exit("no_api_key");
 
     if (!resumed) {
-      // Another sync (e.g. a data-sync after Enable) is running.
+      // Another sync (e.g. a data-sync after Enable) is running, unless its
+      // log was not written for PRODUCT_RETRY_STALE_LOG_MS (a crashed sync).
       const log =
         await productVariantSyncLogRepository.getProductVariantSyncLogByShopId(
           shopId,
         );
-      if (log?.status === "IN_PROGRESS") return { status: "in_progress" };
+      if (
+        log?.status === "IN_PROGRESS" &&
+        !(
+          log.updatedAt &&
+          Date.now() - log.updatedAt.getTime() > PRODUCT_RETRY_STALE_LOG_MS
+        )
+      ) {
+        return { status: "in_progress" };
+      }
     }
 
     const tokenManager = createOfflineTokenManager(shopUrl);
@@ -168,6 +191,9 @@ export async function productRetryHandler(
       shop.orgId,
       shop.siteId,
       data.includeSynced,
+      data.includeExhausted === true,
+      // A run restarted after a stall already counted its first attempts.
+      !resumed,
     );
   } catch (error: unknown) {
     console.error(`[product-retry] ${shopUrl}: error`, error);
@@ -182,10 +208,18 @@ export async function productRetryHandler(
 /**
  * A copy of `productSyncHandler` (product-sync-handler.ts), kept line by line
  * so a change there is easy to repeat here. It differs only in: the client is
- * passed in; the send criterion (no row, a failed row, or `includeSynced`); a
- * product whose variants Yespo all accepted is skipped before its
- * translations are requested; a progress line per page; orphans are only
- * rows created before the run started; it returns a result.
+ * passed in; the send criterion (`shouldSend`: no row, a failed row below the
+ * retry limit, `includeExhausted` or `includeSynced`); a rejection adds 1 to
+ * `retriesCount`; a product with no variant to send is skipped before its
+ * translations are requested; the shop is read again before every page,
+ * before and after a page is sent and on a chunk error, and the run stops
+ * (without orphans, a Yespo event, or creating again a deleted log) once sync
+ * is disabled, the shop is inactive or its API key changed; a run restarted
+ * after a stall does not add to `retriesCount`; a progress line per page;
+ * before a page is sent its rows are read again and variants a product
+ * webhook accepted or deleted meanwhile are skipped; orphans are only rows
+ * created before the run started that Shopify no longer has; it returns a
+ * result.
  * tests/unit/worker/handlers/product-retry-handler.test.ts checks the parity.
  */
 async function syncProducts(
@@ -196,6 +230,8 @@ async function syncProducts(
   orgId: number | null | undefined,
   siteId: string | null | undefined,
   includeSynced: boolean,
+  includeExhausted: boolean,
+  countRetries: boolean,
 ): Promise<ProductRetryResult> {
   console.log(`⏳ Synchronizing products start for ${shop}`);
   // Retry: a run takes hours, so variants created meanwhile (by product
@@ -230,6 +266,30 @@ async function syncProducts(
   // Collects every Shopify variant GID seen across all pages.
   // Used after the loop to find variants deleted from Shopify.
   const seenVariantIds = new Set<string>();
+  // Retry: the send criterion, also used to skip a whole product.
+  const shouldSend = (row: ProductVariantSync | undefined) =>
+    includeSynced ||
+    !row ||
+    (row.syncFailed &&
+      (includeExhausted || row.retriesCount < PRODUCT_SYNC_MAX_RETRIES));
+  let totalExhaustedCount = 0;
+  // Retry: read the shop again, so disabling sync or changing the account
+  // stops a run that takes hours.
+  const shopUnchanged = async () => {
+    const currentShop = await shopRepository.getShop(shop);
+    return (
+      currentShop?.active === true &&
+      currentShop.isProductVariantSyncEnabled === true &&
+      currentShop.apiKey === apiKey
+    );
+  };
+  const stop = () => {
+    console.log(
+      `[product-retry] ${shop}: stopped — sync disabled or account changed`,
+    );
+    cancelled = true;
+    cursor = null;
+  };
 
   try {
     do {
@@ -238,7 +298,7 @@ async function syncProducts(
         // ends the sync with ERROR like any other chunk error.
         marketsConfig ??= await fetchShopMarketsConfig({ client });
 
-        if (shopData?.isProductVariantSyncEnabled) {
+        if (await shopUnchanged()) {
           const response = await getProducts({
             client,
             count: PRODUCTS_CHUNK_SIZE,
@@ -253,33 +313,38 @@ async function syncProducts(
             countries: marketsConfig.countries,
           });
 
-          const productVariantsData: ProductVariant[] = [];
+          let productVariantsData: ProductVariant[] = [];
+          // Retry: the variant GID of each payload, for the read before the send.
+          const payloadVariantIds: string[] = [];
           let chunkSkippedCount = 0;
           let chunkFailedCount = 0;
+          // Retry: failed variants not sent (retry limit reached).
+          let chunkExhaustedCount = 0;
 
           for (const product of products) {
             const variants = await fetchAllProductVariants({ client, product });
 
-            // Read once, before the translations: a product whose variants
-            // Yespo all accepted is skipped without requesting them.
+            // Read once, before the translations: a product with no variant
+            // to send is skipped without requesting them.
             const variantIds = variants.map((variant) => variant.id);
             const productVariantSyncs =
               await productVariantSyncRepository.getProductVariantSyncByVariantIds(
                 shopId,
                 variantIds,
               );
+            const rowOf = (variantId: string) =>
+              productVariantSyncs.find((row) => row.variantId === variantId);
 
             if (
               !includeSynced &&
-              variants.every((variant) =>
-                productVariantSyncs.some(
-                  (row) => row.variantId === variant.id && !row.syncFailed,
-                ),
-              )
+              !variants.some((variant) => shouldSend(rowOf(variant.id)))
             ) {
-              // Seen, so the orphan step below does not delete them.
-              for (const variant of variants) seenVariantIds.add(variant.id);
-              chunkSkippedCount += variants.length;
+              for (const variant of variants) {
+                // Seen, so the orphan step below does not delete them.
+                seenVariantIds.add(variant.id);
+                if (rowOf(variant.id)?.syncFailed) chunkExhaustedCount++;
+                else chunkSkippedCount++;
+              }
               continue;
             }
 
@@ -326,13 +391,8 @@ async function syncProducts(
                 productUpdatedDate,
               );
 
-              // Retry: dates are not compared; a row Yespo accepted is skipped
-              // unless includeSynced.
-              if (
-                includeSynced ||
-                !productVariantSync ||
-                productVariantSync.syncFailed
-              ) {
+              // Retry: dates are not compared; see shouldSend.
+              if (shouldSend(productVariantSync)) {
                 const action = yespoProductAction(productVariantSync);
                 // Use the public custom domain for URL construction (fallback when
                 // onlineStoreUrl is null). shopData.domain is the primary domain
@@ -349,6 +409,7 @@ async function syncProducts(
                   publishedInAnyMarket.get(product.id) ?? false,
                 );
                 productVariantsData.push(payload);
+                payloadVariantIds.push(variant.id);
 
                 const currentTagKeys = Object.keys(payload.tags ?? {});
                 await productVariantSyncRepository.createOrUpdateProductVariantSync(
@@ -371,10 +432,42 @@ async function syncProducts(
                     },
                   },
                 );
+              } else if (productVariantSync?.syncFailed) {
+                chunkExhaustedCount++;
               } else {
                 chunkSkippedCount++;
               }
             }
+          }
+
+          // Retry: check again before sending, since reading a page takes
+          // minutes: nothing goes to a disconnected account. Rows written
+          // above stay syncFailed, so the next sync sends them.
+          if (productVariantsData.length > 0 && !(await shopUnchanged())) {
+            stop();
+            continue;
+          }
+
+          // Retry: rows written above are syncFailed; a product webhook that
+          // Yespo accepted meanwhile set false (fresher data), a products/delete
+          // removed them. Those variants are skipped, so stale data does not
+          // overwrite the webhook's or create the deleted product again.
+          if (productVariantsData.length > 0) {
+            const stillFailed = new Set(
+              (
+                await productVariantSyncRepository.getProductVariantSyncByVariantIds(
+                  shopId,
+                  payloadVariantIds,
+                )
+              )
+                .filter((row) => row.syncFailed)
+                .map((row) => row.variantId),
+            );
+            const pageSize = productVariantsData.length;
+            productVariantsData = productVariantsData.filter((_, position) =>
+              stillFailed.has(payloadVariantIds[position]),
+            );
+            chunkSkippedCount += pageSize - productVariantsData.length;
           }
 
           for (
@@ -422,12 +515,21 @@ async function syncProducts(
               shopId,
               variantsChunk.map((variant) => variant.productId),
               variantsUpdateResponse,
+              { countRetries },
             );
           }
 
-          totalFailedCount += chunkFailedCount;
+          totalFailedCount += chunkFailedCount + chunkExhaustedCount;
+          totalExhaustedCount += chunkExhaustedCount;
           totalSkippedCount += chunkSkippedCount;
           totalSyncedCount += productVariantsData.length - chunkFailedCount;
+
+          // Retry: a disconnect or uninstall during the send deletes the log;
+          // the upsert below would create it again.
+          if (!(await shopUnchanged())) {
+            stop();
+            continue;
+          }
 
           await productVariantSyncLogRepository.createOrUpdateProductVariantSyncLog(
             {
@@ -447,15 +549,22 @@ async function syncProducts(
           page++;
           console.log(
             `[product-retry] ${shop}: page ${page}, synced ${totalSyncedCount}, ` +
-              `failed ${totalFailedCount}, skipped ${totalSkippedCount}`,
+              `failed ${totalFailedCount} (exhausted ${totalExhaustedCount}), ` +
+              `skipped ${totalSkippedCount}`,
           );
         } else {
-          console.log(`⚠️ Synchronization products cancelled for ${shop}`);
-          cancelled = true;
-          cursor = null;
+          stop();
         }
       } catch (error: any) {
         console.error("Error products sync in chunk", error);
+
+        // Retry: an error after a disconnect or uninstall (e.g. the revoked
+        // token) stops the run without an event or an ERROR log. A failed
+        // read keeps the usual error path.
+        if (!(await shopUnchanged().catch(() => true))) {
+          stop();
+          continue;
+        }
 
         await sendLogEvent({
           orgId,
@@ -476,13 +585,35 @@ async function syncProducts(
 
     // Detect variants that exist in our DB but are no longer present in Shopify
     // (i.e. were deleted from Shopify since the last sync run).
-    if (shopData?.isProductVariantSyncEnabled) {
+    // Retry: not after a stop.
+    if (!cancelled) {
       const allTrackedIds =
         await productVariantSyncRepository.getVariantIdsByShop(
           shopId,
           runStartedAt,
         );
-      const deletedIds = allTrackedIds.filter((id) => !seenVariantIds.has(id));
+      const candidateIds = allTrackedIds.filter(
+        (id) => !seenVariantIds.has(id),
+      );
+      // Retry: the run reads only active products published to the Online
+      // Store, while product webhooks sync any product, so only variants
+      // Shopify no longer has are deleted. A failed check deletes nothing.
+      let deletedIds: string[] = [];
+      if (candidateIds.length > 0) {
+        try {
+          deletedIds = await getMissingVariantIds({
+            client,
+            variantIds: candidateIds,
+          });
+        } catch (error: unknown) {
+          console.error(
+            `[product-retry] ${shop}: orphans not deleted, the Shopify check failed:`,
+            error,
+          );
+          // A disconnect or uninstall (the revoked token) stops the run.
+          if (!(await shopUnchanged().catch(() => true))) stop();
+        }
+      }
 
       if (deletedIds.length > 0) {
         console.log(
@@ -516,18 +647,29 @@ async function syncProducts(
       }
     }
 
-    await productVariantSyncLogRepository.createOrUpdateProductVariantSyncLog({
-      status: "COMPLETE",
-      skippedCount: totalSkippedCount,
-      failedCount: totalFailedCount,
-      syncedCount: totalSyncedCount,
-      totalCount: variantsCount,
-      shop: {
-        connect: {
-          id: shopId,
+    // Retry: after a stop, a log that disconnect or uninstall deleted is not
+    // created again.
+    if (
+      !cancelled ||
+      (await productVariantSyncLogRepository.getProductVariantSyncLogByShopId(
+        shopId,
+      ))
+    ) {
+      await productVariantSyncLogRepository.createOrUpdateProductVariantSyncLog(
+        {
+          status: "COMPLETE",
+          skippedCount: totalSkippedCount,
+          failedCount: totalFailedCount,
+          syncedCount: totalSyncedCount,
+          totalCount: variantsCount,
+          shop: {
+            connect: {
+              id: shopId,
+            },
+          },
         },
-      },
-    });
+      );
+    }
 
     console.log(`✅ Synchronizing products finish for ${shop}`);
   } catch (error: any) {
@@ -551,6 +693,7 @@ async function syncProducts(
       syncedCount: totalSyncedCount,
       failedCount: totalFailedCount,
       skippedCount: totalSkippedCount,
+      exhaustedCount: totalExhaustedCount,
       deletedCount,
       errorMessage: error?.message,
     };
@@ -562,6 +705,7 @@ async function syncProducts(
     syncedCount: totalSyncedCount,
     failedCount: totalFailedCount,
     skippedCount: totalSkippedCount,
+    exhaustedCount: totalExhaustedCount,
     deletedCount,
   };
 }

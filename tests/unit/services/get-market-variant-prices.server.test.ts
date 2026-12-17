@@ -20,6 +20,9 @@ mock.module("../../../app/worker/services/create-client", {
 const { getMarketVariantPrices } = await import(
   "../../../app/services/get-market-variant-prices.server"
 );
+const { ShopifyThrottledError } = await import(
+  "../../../app/worker/services/shopify-throttled-error"
+);
 
 const run = () =>
   getMarketVariantPrices({
@@ -57,4 +60,44 @@ test("returns no prices and sends no request without an offline token", async ()
   assert.equal(prices.size, 0);
   assert.equal(createClient.mock.callCount(), 0);
   assert.equal(request.mock.callCount(), 0);
+});
+
+test("a throttled second batch returns the first batch's prices and requests no more", async (t) => {
+  const logError = t.mock.method(console, "error", () => {});
+  const error = new ShopifyThrottledError("demo.myshopify.com", 3);
+  request.mock.mockImplementationOnce(
+    async () =>
+      ({
+        data: {
+          nodes: [
+            {
+              id: "gid://shopify/ProductVariant/1",
+              contextualPricing: {
+                price: { amount: "10.00", currencyCode: "EUR" },
+              },
+            },
+          ],
+        },
+      }) as never,
+    0,
+  );
+  request.mock.mockImplementationOnce(async () => {
+    throw error;
+  }, 1);
+
+  const prices = await getMarketVariantPrices({
+    shopUrl: "demo.myshopify.com",
+    variantIds: Array.from({ length: 251 }, (_, i) => String(i + 1)),
+    marketId: "de",
+  });
+
+  assert.deepEqual(
+    [...prices],
+    [["1", { amount: "10.00", currencyCode: "EUR" }]],
+  );
+  assert.equal(request.mock.callCount(), 2);
+  assert.deepEqual(logError.mock.calls[0]?.arguments, [
+    "Failed to read market variant prices for demo.myshopify.com:",
+    error,
+  ]);
 });

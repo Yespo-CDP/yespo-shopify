@@ -4,6 +4,8 @@ import {
 } from "@shopify/graphql-client";
 import type { ProductTranslationCategory } from "~/@types/product";
 import { apiVersion } from "~/shopify.server";
+import { OfflineTokenStoppedError } from "./offline-token-stopped-error";
+import { ShopifyThrottledError } from "./shopify-throttled-error";
 
 const STOREFRONT_TOKEN_TITLE = "Yespo taxonomy translations";
 
@@ -38,6 +40,12 @@ const getStorefrontAccessToken = async (
       }
     }`,
   );
+  // Without this, any error would look like an empty list and create a token.
+  if (listed.errors) {
+    throw new Error(
+      `Failed to list Storefront access tokens for ${shop}: ${JSON.stringify(listed.errors)}`,
+    );
+  }
   const nodes: Array<{ title?: string; accessToken?: string }> =
     (listed?.data as {
       shop?: {
@@ -168,7 +176,8 @@ const fetchLocalizedTaxonomy = async ({
  *
  * Uses the Storefront API, because Admin `TaxonomyCategory` has no locale.
  * A failure leaves the locale unchanged so the payload builder can still copy
- * the primary-language taxonomy.
+ * the primary-language taxonomy. A throttled Admin request and a stopped job
+ * are thrown instead.
  */
 export const attachLocalizedTaxonomyCategories = async ({
   client,
@@ -235,6 +244,13 @@ export const attachLocalizedTaxonomyCategories = async ({
       }),
     );
   } catch (error) {
+    // The job fails instead of going on without this data.
+    if (
+      error instanceof ShopifyThrottledError ||
+      error instanceof OfflineTokenStoppedError
+    ) {
+      throw error;
+    }
     console.error(
       "[taxonomy] Failed to fetch localized taxonomy:",
       error,

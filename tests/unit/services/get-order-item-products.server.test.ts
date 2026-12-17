@@ -58,3 +58,14 @@ test("returns no links and sends no request without an offline token", async () 
   assert.equal(createClient.mock.callCount(), 0);
   assert.equal(request.mock.callCount(), 0);
 });
+
+test("throws on errors in the response", async () => {
+  request.mock.mockImplementationOnce(async () => ({
+    errors: { graphQLErrors: [{ message: "Access denied for nodes" }] },
+  }) as never);
+
+  await assert.rejects(
+    run(),
+    /Failed to read order item variants for demo\.myshopify\.com: .*Access denied for nodes/,
+  );
+});

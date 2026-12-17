@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
+import { SYNC_MIN_REQUEST_INTERVAL_MS } from "../../../../app/config/constants";
 
 interface StagedRow {
   id: number;
@@ -73,6 +74,14 @@ let marketsConfigError: Error | null = null;
 // Countries with MarketSync rows; by default the same as the enabled ones.
 let syncedCountries: string[] | null = null;
 
+const CLIENT = { client: true };
+// The paced client is a separate marker: the services must get it, not CLIENT.
+const PACED = { paced: true };
+const withRequestPacing = mock.fn<(client: unknown, options: unknown) => unknown>(
+  () => PACED,
+);
+// Clients the Shopify services received.
+const shopifyClients: unknown[] = [];
 const writeLog = mock.fn(async (_data: { countryCode: string; status: string }) => ({}));
 const sendLogEvent = mock.fn(async (_event: { data: unknown; message: string }) => {});
 const updateMarketProducts = mock.fn(async (args: MarketsCall) =>
@@ -119,35 +128,43 @@ mock.module("../../../../app/api/send-log-event", {
   namedExports: { sendLogEvent },
 });
 mock.module("../../../../app/worker/services/create-client", {
-  namedExports: { createClient: () => ({}) },
+  namedExports: { createClient: () => CLIENT },
+});
+mock.module("../../../../app/worker/services/shopify-request-pacing", {
+  namedExports: { withRequestPacing },
 });
 mock.module("../../../../app/worker/services/fetch-shop-markets-config", {
   namedExports: {
-    fetchShopMarketsConfig: async () => marketsConfigError ? Promise.reject(marketsConfigError) : ({
-      markets: [
-        {
-          id: "gid://shopify/Market/1",
-          name: "Europe",
-          handle: "eu",
-          enabled: true,
-          countries,
-          locales: ["de"],
-          rootUrls: {},
-          catalogPublicationIds: [],
-        },
-      ],
-      countries,
-      locales: ["de"],
-    }),
+    fetchShopMarketsConfig: async ({ client }: { client: unknown }) => {
+      shopifyClients.push(client);
+      return marketsConfigError ? Promise.reject(marketsConfigError) : ({
+        markets: [
+          {
+            id: "gid://shopify/Market/1",
+            name: "Europe",
+            handle: "eu",
+            enabled: true,
+            countries,
+            locales: ["de"],
+            rootUrls: {},
+            catalogPublicationIds: [],
+          },
+        ],
+        countries,
+        locales: ["de"],
+      });
+    },
   },
 });
 mock.module("../../../../app/worker/services/bulk-operation.server", {
   namedExports: {
-    runBulkQuery: async () => {
+    runBulkQuery: async ({ client }: { client: unknown }) => {
+      shopifyClients.push(client);
       await onBulkRun();
       return `gid://shopify/BulkOperation/${++bulkCount}`;
     },
-    waitForBulkOperation: async () => {
+    waitForBulkOperation: async ({ client }: { client: unknown }) => {
+      shopifyClients.push(client);
       await onBulkWait();
       return bulkUrl ? { url: bulkUrl, objectCount: 1 } : { url: null, objectCount: 0 };
     },
@@ -457,4 +474,18 @@ test("a failed cleanup of one removed market is not thrown: the ERROR logs make 
   await runSync();
 
   assert.equal(lastStatus("DE"), "ERROR");
+});
+
+test("the market sync paces its Shopify client with SYNC_MIN_REQUEST_INTERVAL_MS", async () => {
+  withRequestPacing.mock.resetCalls();
+  shopifyClients.length = 0;
+
+  await runSync();
+
+  assert.deepEqual(
+    withRequestPacing.mock.calls.map((call) => call.arguments),
+    [[CLIENT, { minIntervalMs: SYNC_MIN_REQUEST_INTERVAL_MS }]],
+  );
+  assert.ok(shopifyClients.length > 0);
+  assert.ok(shopifyClients.every((client) => client === PACED));
 });

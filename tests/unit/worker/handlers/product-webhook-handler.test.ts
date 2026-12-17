@@ -15,6 +15,8 @@ const variant = {
 };
 
 const calls: string[] = [];
+// Arguments of every markProductVariantSyncResults call.
+const marks: unknown[][] = [];
 let defaultLanguageCode: string | null = null;
 let syncRows: unknown[] = [];
 let sendError: Error | null = null;
@@ -48,6 +50,10 @@ const request = async (query: string) =>
       }
     : { errors: { message: "Field doesn't exist" } };
 
+const markProductSyncFailed = mock.fn<
+  (shopId: number, productId: string) => Promise<void>
+>(async () => {});
+
 mock.module("../../../../app/repositories/repositories.server", {
   namedExports: {
     shopRepository: {
@@ -66,6 +72,7 @@ mock.module("../../../../app/repositories/repositories.server", {
       getProductVariantSyncByVariantIds: async () => syncRows,
       createOrUpdateProductVariantSync: async () => ({}),
       getVariantIdsByProductId: async () => [variant.id],
+      markProductSyncFailed,
     },
   },
 });
@@ -80,22 +87,25 @@ mock.module("../../../../app/services/delete-product-variant.service", {
 });
 mock.module("../../../../app/services/refresh-product-variant-sync-log.server", {
   namedExports: {
-    markProductVariantSyncResults: async () => {
+    markProductVariantSyncResults: async (...args: unknown[]) => {
       calls.push("markProductVariantSyncResults");
+      marks.push(args);
     },
     refreshProductVariantSyncLog: async () => {},
   },
 });
+const updateMarketFromWebhook = mock.fn<
+  (args: { tokenManager?: unknown }) => Promise<void>
+>(async () => {});
 mock.module("../../../../app/services/update-market-from-webhook.server", {
-  namedExports: { updateMarketFromWebhook: async () => {} },
+  namedExports: { updateMarketFromWebhook },
 });
 mock.module("../../../../app/worker/services/create-client", {
   namedExports: { createClient: () => ({ request }) },
 });
+const tokenManager = { getAccessToken: async () => "token" };
 mock.module("../../../../app/worker/services/offline-token-manager", {
-  namedExports: {
-    createOfflineTokenManager: () => ({ getAccessToken: async () => "token" }),
-  },
+  namedExports: { createOfflineTokenManager: () => tokenManager },
 });
 mock.module("../../../../app/worker/services/create-product-variant-payload", {
   namedExports: {
@@ -122,7 +132,7 @@ mock.module("../../../../app/worker/services/get-product-translations", {
   namedExports: { getProductTranslations },
 });
 
-const { productWebhookHandler } = await import(
+const { onProductWebhookJobFailed, productWebhookHandler } = await import(
   "../../../../app/worker/handlers/product-webhook-handler"
 );
 
@@ -135,12 +145,24 @@ const run = () =>
 
 beforeEach(() => {
   calls.length = 0;
+  marks.length = 0;
   defaultLanguageCode = null;
   syncRows = [];
   sendError = null;
   updateShop.mock.resetCalls();
   updateProductVariants.mock.resetCalls();
   getProductTranslations.mock.resetCalls();
+  updateMarketFromWebhook.mock.resetCalls();
+});
+
+test("passes the job's token manager to the market update", async () => {
+  await run();
+
+  assert.equal(updateMarketFromWebhook.mock.callCount(), 1);
+  assert.equal(
+    updateMarketFromWebhook.mock.calls[0].arguments[0].tokenManager,
+    tokenManager,
+  );
 });
 
 for (const stored of [null, ""]) {
@@ -156,6 +178,8 @@ for (const stored of [null, ""]) {
       "updateShop",
       "markProductVariantSyncResults",
     ]);
+    // R4: a webhook never counts retries (no options argument).
+    assert.equal(marks.at(-1)!.length, 3);
     assert.deepEqual(updateShop.mock.calls[0].arguments, [
       SHOP,
       { defaultLanguageCode: "uk", defaultCurrency: "UAH" },
@@ -199,4 +223,50 @@ test("replaces a stored language that differs from the primary", async () => {
     SHOP,
     { defaultLanguageCode: "uk", defaultCurrency: "UAH" },
   ]);
+});
+
+// --- failed listener ---------------------------------------------------------
+
+const failedJob = (topic: string, attemptsMade: number) =>
+  ({
+    id: "product-webhook-1-10",
+    data: { shop: SHOP, shopId: 1, topic, productGid: product.id },
+    attemptsMade,
+    opts: { attempts: 5 },
+  }) as unknown as Parameters<typeof onProductWebhookJobFailed>[0];
+
+test("failed listener: a create or update that used up its attempts marks the product's rows failed", async (t) => {
+  t.mock.method(console, "error", () => {});
+  markProductSyncFailed.mock.resetCalls();
+
+  await onProductWebhookJobFailed(failedJob("PRODUCTS_UPDATE", 5), new Error("THROTTLED"));
+  await onProductWebhookJobFailed(failedJob("PRODUCTS_CREATE", 5), new Error("THROTTLED"));
+
+  assert.deepEqual(
+    markProductSyncFailed.mock.calls.map((call) => call.arguments),
+    [
+      [1, product.id],
+      [1, product.id],
+    ],
+  );
+});
+
+test("failed listener: no job, an attempt that will be retried or a delete marks nothing", async (t) => {
+  t.mock.method(console, "error", () => {});
+  markProductSyncFailed.mock.resetCalls();
+
+  await onProductWebhookJobFailed(undefined, new Error("stalled"));
+  await onProductWebhookJobFailed(failedJob("PRODUCTS_UPDATE", 4), new Error("THROTTLED"));
+  await onProductWebhookJobFailed(failedJob("PRODUCTS_DELETE", 5), new Error("Yespo 503"));
+
+  assert.equal(markProductSyncFailed.mock.callCount(), 0);
+});
+
+test("failed listener: a failed write is logged, not thrown", async (t) => {
+  t.mock.method(console, "error", () => {});
+  markProductSyncFailed.mock.mockImplementationOnce(async () => {
+    throw new Error("DB down");
+  });
+
+  await onProductWebhookJobFailed(failedJob("PRODUCTS_UPDATE", 5), new Error("THROTTLED"));
 });

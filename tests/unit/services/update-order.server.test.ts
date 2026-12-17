@@ -30,6 +30,9 @@ mock.module("../../../app/services/get-order-item-products.server", {
 const { updateOrderService } = await import(
   "../../../app/services/update-order.server"
 );
+const { ShopifyThrottledError } = await import(
+  "../../../app/worker/services/shopify-throttled-error"
+);
 
 const payload = {
   id: 1,
@@ -57,7 +60,7 @@ const yespoFails = (status?: number) =>
   });
 
 mock.method(console, "log", () => {});
-mock.method(console, "error", () => {});
+const logError = mock.method(console, "error", () => {});
 
 beforeEach(() => {
   stored = [];
@@ -66,6 +69,7 @@ beforeEach(() => {
   getOrderItemProducts.mock.resetCalls();
   createOrUpdateOrderSync.mock.resetCalls();
   createOrders.mock.resetCalls();
+  logError.mock.resetCalls();
 });
 
 test("does not record OrderSync when Yespo rejects the order", async () => {
@@ -257,4 +261,27 @@ test("failed OrderSync read is thrown and nothing is sent", async () => {
   await assert.rejects(run(), /db down/);
 
   assert.equal(createOrders.mock.callCount(), 0);
+});
+
+test("order item products throttled: the order is sent without links and the error is logged", async () => {
+  const error = new ShopifyThrottledError("demo.com", 3);
+  getOrderItemProducts.mock.mockImplementationOnce(async () => {
+    throw error;
+  });
+
+  await run({
+    ...payload,
+    line_items: [{ id: 11, variant_id: 5, name: "Shirt", quantity: 1, price: "10.00" }],
+  });
+
+  assert.equal(createOrders.mock.callCount(), 1);
+  const [order] = createOrders.mock.calls[0].arguments[0].orders;
+  assert.equal(order.items[0]?.url, undefined);
+  assert.ok(
+    logError.mock.calls.some(
+      (call) =>
+        call.arguments[0] === "Failed to load order item products:" &&
+        call.arguments[1] === error,
+    ),
+  );
 });
