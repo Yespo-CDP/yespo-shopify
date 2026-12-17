@@ -118,3 +118,13 @@ test("markRetryFailed: marks failed and adds 1 to retriesCount; an empty list wr
     ],
   );
 });
+
+test("markProductSyncFailed: marks the product's rows of one shop failed, retriesCount untouched", async () => {
+  const { repository, productVariantSync } = createRepository();
+
+  await repository.markProductSyncFailed(7, "gid://shopify/Product/10");
+
+  assert.deepEqual(productVariantSync.updateMany.mock.calls[0].arguments, [
+    { where: { shopId: 7, productId: "gid://shopify/Product/10" }, data: { syncFailed: true } },
+  ]);
+});

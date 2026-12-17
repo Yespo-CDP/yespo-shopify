@@ -153,8 +153,11 @@ const onProductRetryJobFailed = mock.fn<(job: unknown, error: unknown) => Promis
 mock.module("../../../app/worker/handlers/product-retry-handler", {
   namedExports: { productRetryHandler, onProductRetryJobFailed },
 });
+const onProductWebhookJobFailed = mock.fn<(job: unknown, error: unknown) => Promise<void>>(
+  async () => {},
+);
 mock.module("../../../app/worker/handlers/product-webhook-handler", {
-  namedExports: { productWebhookHandler: async () => {} },
+  namedExports: { productWebhookHandler: async () => {}, onProductWebhookJobFailed },
 });
 const webhookEventHandler = mock.fn(async (_data: unknown) => {});
 mock.module("../../../app/worker/handlers/webhook-event-handler", {
@@ -285,6 +288,15 @@ test("product-retry job: the failed event goes to onProductRetryJobFailed", () =
   failedListeners.get("product-retry")!(job, error);
 
   assert.deepEqual(onProductRetryJobFailed.mock.calls[0].arguments, [job, error]);
+});
+
+test("product-webhooks job: the failed event goes to onProductWebhookJobFailed", () => {
+  const job = { data: { shopId: 1 } };
+  const error = new Error("Shopify THROTTLED");
+
+  failedListeners.get("product-webhook")!(job, error);
+
+  assert.deepEqual(onProductWebhookJobFailed.mock.calls[0].arguments, [job, error]);
 });
 
 const runMarketSync = (job: { data: unknown; [key: string]: unknown }) =>

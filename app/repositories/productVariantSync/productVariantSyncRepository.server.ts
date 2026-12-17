@@ -109,4 +109,10 @@ export default interface ProductVariantSyncRepository {
    * (a Yespo rejection during product retry). An empty list does nothing.
    */
   markRetryFailed(shopId: number, variantIds: string[]): Promise<void>;
+
+  /**
+   * Marks every variant of the shop's product failed, leaving `retriesCount`
+   * (a product webhook job that used up its attempts).
+   */
+  markProductSyncFailed(shopId: number, productId: string): Promise<void>;
 }

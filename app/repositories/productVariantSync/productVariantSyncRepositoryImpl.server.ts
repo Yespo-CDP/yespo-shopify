@@ -196,4 +196,11 @@ export default class ProductVariantSyncRepositoryImpl
       data: { syncFailed: true, retriesCount: { increment: 1 } },
     });
   }
+
+  async markProductSyncFailed(shopId: number, productId: string): Promise<void> {
+    await this.database.productVariantSync.updateMany({
+      where: { shopId, productId },
+      data: { syncFailed: true },
+    });
+  }
 }

@@ -20,7 +20,10 @@ import { customerSyncHandler } from "./handlers/customer-sync-handler";
 import { orderSyncHandler } from "./handlers/order-sync-handler";
 import { productSyncHandler } from "./handlers/product-sync-handler";
 import { marketSyncHandler } from "./handlers/market-sync-handler";
-import { productWebhookHandler } from "./handlers/product-webhook-handler";
+import {
+  onProductWebhookJobFailed,
+  productWebhookHandler,
+} from "./handlers/product-webhook-handler";
 import {
   onProductRetryJobFailed,
   productRetryHandler,
@@ -289,13 +292,18 @@ const productWebhookWorker = new Worker<ProductWebhookJobData>(
     concurrency: 1,
   },
 );
+productWebhookWorker.on(
+  "failed",
+  (job, error) => void onProductWebhookJobFailed(job, error),
+);
 
 // Product retry (resync:failed-products --mode=retry and the daily cron): two
 // shops at a time per worker process; one shop never runs twice at once (job
 // id per shop), and Shopify limits are per shop. A run cut by a deploy or a
 // dyno restart (SIGKILL after 30 s) stalls and is picked up again after the
 // start; the handler goes on with what is left. The 4th stall over the job's
-// life fails it, see the "failed" listener.
+// life fails it without the Worker's "failed" event (BullMQ emits only
+// "stalled"), so its IN_PROGRESS log waits for PRODUCT_RETRY_STALE_LOG_MS.
 const productRetryWorker = new Worker<ProductRetryJobData>(
   PRODUCT_RETRY_QUEUE_NAME,
   async (job) => {

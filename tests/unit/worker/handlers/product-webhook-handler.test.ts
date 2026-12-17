@@ -50,6 +50,10 @@ const request = async (query: string) =>
       }
     : { errors: { message: "Field doesn't exist" } };
 
+const markProductSyncFailed = mock.fn<
+  (shopId: number, productId: string) => Promise<void>
+>(async () => {});
+
 mock.module("../../../../app/repositories/repositories.server", {
   namedExports: {
     shopRepository: {
@@ -68,6 +72,7 @@ mock.module("../../../../app/repositories/repositories.server", {
       getProductVariantSyncByVariantIds: async () => syncRows,
       createOrUpdateProductVariantSync: async () => ({}),
       getVariantIdsByProductId: async () => [variant.id],
+      markProductSyncFailed,
     },
   },
 });
@@ -127,7 +132,7 @@ mock.module("../../../../app/worker/services/get-product-translations", {
   namedExports: { getProductTranslations },
 });
 
-const { productWebhookHandler } = await import(
+const { onProductWebhookJobFailed, productWebhookHandler } = await import(
   "../../../../app/worker/handlers/product-webhook-handler"
 );
 
@@ -218,4 +223,50 @@ test("replaces a stored language that differs from the primary", async () => {
     SHOP,
     { defaultLanguageCode: "uk", defaultCurrency: "UAH" },
   ]);
+});
+
+// --- failed listener ---------------------------------------------------------
+
+const failedJob = (topic: string, attemptsMade: number) =>
+  ({
+    id: "product-webhook-1-10",
+    data: { shop: SHOP, shopId: 1, topic, productGid: product.id },
+    attemptsMade,
+    opts: { attempts: 5 },
+  }) as unknown as Parameters<typeof onProductWebhookJobFailed>[0];
+
+test("failed listener: a create or update that used up its attempts marks the product's rows failed", async (t) => {
+  t.mock.method(console, "error", () => {});
+  markProductSyncFailed.mock.resetCalls();
+
+  await onProductWebhookJobFailed(failedJob("PRODUCTS_UPDATE", 5), new Error("THROTTLED"));
+  await onProductWebhookJobFailed(failedJob("PRODUCTS_CREATE", 5), new Error("THROTTLED"));
+
+  assert.deepEqual(
+    markProductSyncFailed.mock.calls.map((call) => call.arguments),
+    [
+      [1, product.id],
+      [1, product.id],
+    ],
+  );
+});
+
+test("failed listener: no job, an attempt that will be retried or a delete marks nothing", async (t) => {
+  t.mock.method(console, "error", () => {});
+  markProductSyncFailed.mock.resetCalls();
+
+  await onProductWebhookJobFailed(undefined, new Error("stalled"));
+  await onProductWebhookJobFailed(failedJob("PRODUCTS_UPDATE", 4), new Error("THROTTLED"));
+  await onProductWebhookJobFailed(failedJob("PRODUCTS_DELETE", 5), new Error("Yespo 503"));
+
+  assert.equal(markProductSyncFailed.mock.callCount(), 0);
+});
+
+test("failed listener: a failed write is logged, not thrown", async (t) => {
+  t.mock.method(console, "error", () => {});
+  markProductSyncFailed.mock.mockImplementationOnce(async () => {
+    throw new Error("DB down");
+  });
+
+  await onProductWebhookJobFailed(failedJob("PRODUCTS_UPDATE", 5), new Error("THROTTLED"));
 });

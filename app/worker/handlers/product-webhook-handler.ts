@@ -1,3 +1,5 @@
+import type { Job } from "bullmq";
+
 import type { ProductVariant } from "~/@types/productVariant";
 import type { Shop } from "~/@types/shop";
 import { updateProductVariants } from "~/api/update-product-variants";
@@ -62,6 +64,43 @@ export async function productWebhookHandler(
   }
 
   await syncProductFromAdmin(data, shopData);
+}
+
+/**
+ * `failed` listener of the product-webhooks worker. When a create or update
+ * job used up its attempts (e.g. Shopify THROTTLED or a stopped token before
+ * the rows were written), marks the product's rows failed, so the nightly
+ * product retry sends it (while `retriesCount` is below the limit). A delete
+ * is left to the retry's orphan step. A job that BullMQ failed for stalling
+ * does not reach it (the Worker emits only `stalled`). Never throws.
+ */
+export async function onProductWebhookJobFailed(
+  job: Job<ProductWebhookJobData> | undefined,
+  error: Error,
+) {
+  try {
+    console.error(
+      `[product-webhook] ${job?.id ?? "unknown job"} failed:`,
+      error?.message,
+    );
+    if (
+      !job?.data ||
+      job.attemptsMade < (job.opts.attempts ?? 1) ||
+      (job.data.topic !== "PRODUCTS_CREATE" &&
+        job.data.topic !== "PRODUCTS_UPDATE")
+    ) {
+      return;
+    }
+    await productVariantSyncRepository.markProductSyncFailed(
+      job.data.shopId,
+      job.data.productGid,
+    );
+  } catch (markError: unknown) {
+    console.error(
+      "[product-webhook] failed to mark the product's rows failed:",
+      markError,
+    );
+  }
 }
 
 async function syncProductFromAdmin(
