@@ -36,6 +36,9 @@ const { createOfflineTokenManager } = await import(
 const { ShopifyThrottledError } = await import(
   "../../../../app/worker/services/shopify-throttled-error"
 );
+const { OfflineTokenStoppedError } = await import(
+  "../../../../app/worker/services/offline-token-stopped-error"
+);
 
 const QUERY = "query { shop { name } }";
 
@@ -208,7 +211,12 @@ test("stops the job after more than 10 failed requests; a recovered request rese
   storedSession.accessToken = "bad";
 
   await failRequests(10);
-  await assert.rejects(client.request(QUERY), /more than 10 requests/);
+  await assert.rejects(
+    client.request(QUERY),
+    (error) =>
+      error instanceof OfflineTokenStoppedError &&
+      /more than 10 requests/.test(error.message),
+  );
 
   const sentBeforeStop = graphqlTokens.length;
   await assert.rejects(client.request(QUERY), /job stopped/);

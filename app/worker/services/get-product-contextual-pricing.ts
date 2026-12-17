@@ -7,6 +7,8 @@ import {
   isProductInMarket,
   publicationIdsForCountries,
 } from "./market-catalogs";
+import { OfflineTokenStoppedError } from "./offline-token-stopped-error";
+import { ShopifyThrottledError } from "./shopify-throttled-error";
 import {
   priceFieldAlias,
   publicationFieldAlias,
@@ -48,6 +50,8 @@ export interface ProductContextualPricingResult {
  * @param client - Shopify Admin GraphQL client
  * @param productGid - Product GID (e.g. "gid://shopify/Product/123")
  * @param config - Enabled markets, including each market's catalog publications
+ * @returns null on a missing product or a failed request; a throttled request
+ * and a stopped job are thrown instead
  */
 export async function getProductContextualPricing({
   client,
@@ -176,6 +180,13 @@ export async function getProductContextualPricing({
 
     return { productId, handle, publishedInCountry, variants: allVariants };
   } catch (error) {
+    // The job fails instead of going on without this data.
+    if (
+      error instanceof ShopifyThrottledError ||
+      error instanceof OfflineTokenStoppedError
+    ) {
+      throw error;
+    }
     console.error(
       "[market-webhook] Failed to fetch contextual pricing:",
       error,

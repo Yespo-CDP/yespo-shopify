@@ -1,5 +1,6 @@
 import { getOfflineAccessToken } from "~/services/get-offline-session.server";
 import { sessionStorage } from "~/shopify.server";
+import { OfflineTokenStoppedError } from "./offline-token-stopped-error";
 
 /** A job stops once more than this many requests fail with a rejected token. */
 export const MAX_FAILED_TOKEN_REQUESTS = 10;
@@ -28,7 +29,7 @@ export interface OfflineTokenManager {
   recordFailedRequest(): void;
   /** A request succeeded after a refresh: resets the failure counter. */
   recordRecoveredRequest(): void;
-  /** Throws once more than MAX_FAILED_TOKEN_REQUESTS requests failed. */
+  /** Throws `OfflineTokenStoppedError` once more than MAX_FAILED_TOKEN_REQUESTS requests failed. */
   throwIfStopped(): void;
 }
 
@@ -149,9 +150,7 @@ export function createOfflineTokenManager(shop: string): OfflineTokenManager {
     },
     throwIfStopped: () => {
       if (failedRequests > MAX_FAILED_TOKEN_REQUESTS) {
-        throw new Error(
-          `Shopify rejected the access token for ${shop} in more than ${MAX_FAILED_TOKEN_REQUESTS} requests; job stopped`,
-        );
+        throw new OfflineTokenStoppedError(shop, MAX_FAILED_TOKEN_REQUESTS);
       }
     },
   };
