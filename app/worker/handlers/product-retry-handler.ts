@@ -18,6 +18,7 @@ import { createOfflineTokenManager } from "../services/offline-token-manager";
 import { withRequestPacing } from "../services/shopify-request-pacing";
 import { getProducts } from "../services/get-products";
 import { getProductVariantsCount } from "../services/get-product-variants-count";
+import { getMissingVariantIds } from "../services/get-missing-variant-ids";
 import { fetchAllProductVariants } from "../services/get-product-variants";
 import { createProductVariantPayload } from "../services/create-product-variant-payload";
 import { yespoProductAction } from "../services/yespo-product-action";
@@ -90,9 +91,10 @@ export async function markProductRetryLogAsError(shopId: number) {
 }
 
 /**
- * `failed` listener of the product-retry worker: also covers a job that
- * stalled more than `maxStalledCount` times, whose processor never runs again.
- * Never throws.
+ * `failed` listener of the product-retry worker (a job whose processor threw).
+ * A job that stalled more than `maxStalledCount` times does not reach it: BullMQ
+ * fails it in Redis and the Worker emits only `stalled`, so its IN_PROGRESS log
+ * waits for PRODUCT_RETRY_STALE_LOG_MS. Never throws.
  */
 export async function onProductRetryJobFailed(
   job: Job<ProductRetryJobData> | undefined,
@@ -213,8 +215,11 @@ export async function productRetryHandler(
  * before and after a page is sent and on a chunk error, and the run stops
  * (without orphans, a Yespo event, or creating again a deleted log) once sync
  * is disabled, the shop is inactive or its API key changed; a run restarted
- * after a stall does not add to `retriesCount`; a progress line per page; orphans are only rows
- * created before the run started; it returns a result.
+ * after a stall does not add to `retriesCount`; a progress line per page;
+ * before a page is sent its rows are read again and variants a product
+ * webhook accepted or deleted meanwhile are skipped; orphans are only rows
+ * created before the run started that Shopify no longer has; it returns a
+ * result.
  * tests/unit/worker/handlers/product-retry-handler.test.ts checks the parity.
  */
 async function syncProducts(
@@ -308,7 +313,9 @@ async function syncProducts(
             countries: marketsConfig.countries,
           });
 
-          const productVariantsData: ProductVariant[] = [];
+          let productVariantsData: ProductVariant[] = [];
+          // Retry: the variant GID of each payload, for the read before the send.
+          const payloadVariantIds: string[] = [];
           let chunkSkippedCount = 0;
           let chunkFailedCount = 0;
           // Retry: failed variants not sent (retry limit reached).
@@ -402,6 +409,7 @@ async function syncProducts(
                   publishedInAnyMarket.get(product.id) ?? false,
                 );
                 productVariantsData.push(payload);
+                payloadVariantIds.push(variant.id);
 
                 const currentTagKeys = Object.keys(payload.tags ?? {});
                 await productVariantSyncRepository.createOrUpdateProductVariantSync(
@@ -438,6 +446,28 @@ async function syncProducts(
           if (productVariantsData.length > 0 && !(await shopUnchanged())) {
             stop();
             continue;
+          }
+
+          // Retry: rows written above are syncFailed; a product webhook that
+          // Yespo accepted meanwhile set false (fresher data), a products/delete
+          // removed them. Those variants are skipped, so stale data does not
+          // overwrite the webhook's or create the deleted product again.
+          if (productVariantsData.length > 0) {
+            const stillFailed = new Set(
+              (
+                await productVariantSyncRepository.getProductVariantSyncByVariantIds(
+                  shopId,
+                  payloadVariantIds,
+                )
+              )
+                .filter((row) => row.syncFailed)
+                .map((row) => row.variantId),
+            );
+            const pageSize = productVariantsData.length;
+            productVariantsData = productVariantsData.filter((_, position) =>
+              stillFailed.has(payloadVariantIds[position]),
+            );
+            chunkSkippedCount += pageSize - productVariantsData.length;
           }
 
           for (
@@ -562,7 +592,28 @@ async function syncProducts(
           shopId,
           runStartedAt,
         );
-      const deletedIds = allTrackedIds.filter((id) => !seenVariantIds.has(id));
+      const candidateIds = allTrackedIds.filter(
+        (id) => !seenVariantIds.has(id),
+      );
+      // Retry: the run reads only active products published to the Online
+      // Store, while product webhooks sync any product, so only variants
+      // Shopify no longer has are deleted. A failed check deletes nothing.
+      let deletedIds: string[] = [];
+      if (candidateIds.length > 0) {
+        try {
+          deletedIds = await getMissingVariantIds({
+            client,
+            variantIds: candidateIds,
+          });
+        } catch (error: unknown) {
+          console.error(
+            `[product-retry] ${shop}: orphans not deleted, the Shopify check failed:`,
+            error,
+          );
+          // A disconnect or uninstall (the revoked token) stops the run.
+          if (!(await shopUnchanged().catch(() => true))) stop();
+        }
+      }
 
       if (deletedIds.length > 0) {
         console.log(
