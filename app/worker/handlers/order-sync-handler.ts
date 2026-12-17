@@ -6,12 +6,13 @@ import {
 } from "~/repositories/repositories.server";
 import { createOrders } from "~/api/create-orders";
 import { createClient } from "../services/create-client";
+import { withRequestPacing } from "../services/shopify-request-pacing";
 import type { OfflineTokenManager } from "../services/offline-token-manager";
 import { getOrders } from "../services/get-orders";
 import { getOrdersCount } from "../services/get-orders-count";
 import { createOrderPayload } from "../services/create-order-payload";
 import { sendLogEvent } from "~/api/send-log-event";
-import { EVENT_MESSAGES } from "~/config/constants";
+import { EVENT_MESSAGES, SYNC_MIN_REQUEST_INTERVAL_MS } from "~/config/constants";
 import { normalizeYespoItems } from "~/utils/normalize-yespo-items";
 
 const ORDERS_CHUNK_SIZE = 150; // Shopify max limit 250 (this does not include 100 lineItems in each orders)
@@ -55,7 +56,10 @@ export const orderSyncHandler = async (
   const shopRecord = await shopRepository.getShop(shop);
   const logDomain = shopRecord?.domain || shop;
 
-  const client = createClient({ shop, accessToken, tokenManager });
+  const client = withRequestPacing(
+    createClient({ shop, accessToken, tokenManager }),
+    { minIntervalMs: SYNC_MIN_REQUEST_INTERVAL_MS },
+  );
   const ordersCount = await getOrdersCount({ client });
 
   let cursor: string | null | undefined = null;

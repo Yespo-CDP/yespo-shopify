@@ -133,6 +133,9 @@ export const PRODUCT_SYNC_MAX_RETRIES = 3;
 /** Pause between Shopify Admin requests for retry jobs (cron and the script default). */
 export const PRODUCT_RETRY_DEFAULT_DELAY_MS = 500;
 
+/** Pause between Shopify Admin requests of data-sync and market sync jobs; the bucket reserve still applies. */
+export const SYNC_MIN_REQUEST_INTERVAL_MS = 0;
+
 /**
  * An IN_PROGRESS product sync log older than this is treated as left by a
  * crashed sync: product retry (cron and script) goes on instead of waiting.

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
+import { SYNC_MIN_REQUEST_INTERVAL_MS } from "../../../../app/config/constants";
 
 const SHOP_URL = "demo.myshopify.com";
 const SHOPIFY_UPDATED_AT = "2026-01-02T00:00:00Z";
@@ -972,6 +973,28 @@ for (const [label, arrange] of parityCases) {
     assert.deepEqual(retryShopifyCalls, handlerShopifyCalls);
   });
 }
+
+test("parity with productSyncHandler: both pace the created client once and sync with the paced one", async () => {
+  await runHandler();
+  const handlerPacing = withRequestPacing.mock.calls.map((call) => call.arguments);
+  const handlerClients = getProducts.mock.calls.map((call) => call.arguments[0].client);
+
+  resetState();
+  withRequestPacing.mock.resetCalls();
+  getProducts.mock.resetCalls();
+  await retry({ delayMs: 750 });
+
+  assert.deepEqual(handlerPacing, [
+    [BASE_CLIENT, { minIntervalMs: SYNC_MIN_REQUEST_INTERVAL_MS }],
+  ]);
+  assert.deepEqual(
+    withRequestPacing.mock.calls.map((call) => call.arguments),
+    [[BASE_CLIENT, { minIntervalMs: 750 }]],
+  );
+  assert.ok(handlerClients.length > 0);
+  assert.ok(handlerClients.every((client) => client === PACED_CLIENT));
+  assert.ok(getProducts.mock.calls.every((call) => call.arguments[0].client === PACED_CLIENT));
+});
 
 test("parity with productSyncHandler: sync disabled when the sync starts", async () => {
   shop!.isProductVariantSyncEnabled = false;

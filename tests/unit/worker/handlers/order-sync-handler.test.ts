@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
+import { SYNC_MIN_REQUEST_INTERVAL_MS } from "../../../../app/config/constants";
 import { format } from "node:util";
 
 const orders = [1, 2, 3].map((id) => ({
@@ -8,6 +9,14 @@ const orders = [1, 2, 3].map((id) => ({
   updatedAt: "2026-01-02T00:00:00Z",
 }));
 
+const CLIENT = { client: true };
+// The paced client is a separate marker: the services must get it, not CLIENT.
+const PACED = { paced: true };
+const withRequestPacing = mock.fn<(client: unknown, options: unknown) => unknown>(
+  () => PACED,
+);
+// Clients the Shopify services received.
+const shopifyClients: unknown[] = [];
 const createOrUpdateOrderSync = mock.fn(async (_data: unknown) => ({}));
 let createOrders = mock.fn(async (_args: unknown): Promise<unknown> => ({}));
 
@@ -27,13 +36,26 @@ mock.module("../../../../app/api/create-orders", {
   namedExports: { createOrders: (args: unknown) => createOrders(args) },
 });
 mock.module("../../../../app/worker/services/create-client", {
-  namedExports: { createClient: () => ({}) },
+  namedExports: { createClient: () => CLIENT },
+});
+mock.module("../../../../app/worker/services/shopify-request-pacing", {
+  namedExports: { withRequestPacing },
 });
 mock.module("../../../../app/worker/services/get-orders", {
-  namedExports: { getOrders: async () => ({ orders, cursor: null }) },
+  namedExports: {
+    getOrders: async ({ client }: { client: unknown }) => {
+      shopifyClients.push(client);
+      return { orders, cursor: null };
+    },
+  },
 });
 mock.module("../../../../app/worker/services/get-orders-count", {
-  namedExports: { getOrdersCount: async () => orders.length },
+  namedExports: {
+    getOrdersCount: async ({ client }: { client: unknown }) => {
+      shopifyClients.push(client);
+      return orders.length;
+    },
+  },
 });
 mock.module("../../../../app/worker/services/create-order-payload", {
   namedExports: {
@@ -96,4 +118,18 @@ test("Yespo response body is not printed when the request throws", async (t) => 
     .join("\n");
   assert.match(printed, /Error orders sync in chunk.*HTTP 400: Bad Request/);
   assert.doesNotMatch(printed, /a@b\.c/);
+});
+
+test("the order sync paces its Shopify client with SYNC_MIN_REQUEST_INTERVAL_MS", async () => {
+  withRequestPacing.mock.resetCalls();
+  shopifyClients.length = 0;
+
+  await orderSyncHandler("demo.myshopify.com", "token", "key", 1);
+
+  assert.deepEqual(
+    withRequestPacing.mock.calls.map((call) => call.arguments),
+    [[CLIENT, { minIntervalMs: SYNC_MIN_REQUEST_INTERVAL_MS }]],
+  );
+  assert.ok(shopifyClients.length > 0);
+  assert.ok(shopifyClients.every((client) => client === PACED));
 });

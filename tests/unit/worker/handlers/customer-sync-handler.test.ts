@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
+import { SYNC_MIN_REQUEST_INTERVAL_MS } from "../../../../app/config/constants";
 
 const createCustomer = (id: number, email?: string, phone?: string) => ({
   id: `gid://shopify/Customer/${id}`,
@@ -22,6 +23,14 @@ const mixedCustomers = [
   createCustomer(5),
 ];
 
+const CLIENT = { client: true };
+// The paced client is a separate marker: the services must get it, not CLIENT.
+const PACED = { paced: true };
+const withRequestPacing = mock.fn<(client: unknown, options: unknown) => unknown>(
+  () => PACED,
+);
+// Clients the Shopify services received.
+const shopifyClients: unknown[] = [];
 let pages = [emailCustomers];
 
 const createOrUpdateCustomerSync = mock.fn(async (_data: unknown) => ({}));
@@ -46,11 +55,15 @@ mock.module("../../../../app/api/update-contacts", {
   namedExports: { updateContacts: (args: unknown) => updateContacts(args) },
 });
 mock.module("../../../../app/worker/services/create-client", {
-  namedExports: { createClient: () => ({}) },
+  namedExports: { createClient: () => CLIENT },
+});
+mock.module("../../../../app/worker/services/shopify-request-pacing", {
+  namedExports: { withRequestPacing },
 });
 mock.module("../../../../app/worker/services/get-customers", {
   namedExports: {
-    getCustomers: async ({ cursor }: { cursor?: string | null }) => {
+    getCustomers: async ({ client, cursor }: { client: unknown; cursor?: string | null }) => {
+      shopifyClients.push(client);
       const page = Number(cursor ?? 0);
       return {
         customers: pages[page],
@@ -60,7 +73,12 @@ mock.module("../../../../app/worker/services/get-customers", {
   },
 });
 mock.module("../../../../app/worker/services/get-customers-count", {
-  namedExports: { getCustomersCount: async () => pages.flat().length },
+  namedExports: {
+    getCustomersCount: async ({ client }: { client: unknown }) => {
+      shopifyClients.push(client);
+      return pages.flat().length;
+    },
+  },
 });
 mock.module("../../../../app/services/fetch-contact-market-context.server", {
   namedExports: { fetchContactMarketContext: async () => null },
@@ -294,4 +312,18 @@ test("errorMessage: no marker in the chunk, chunk counted as failed, sync goes o
   const logged = JSON.stringify(consoleError.mock.calls[0].arguments);
   assert.match(logged, /limit/);
   assert.doesNotMatch(logged, /example\.com|380501112233/);
+});
+
+test("the customer sync paces its Shopify client with SYNC_MIN_REQUEST_INTERVAL_MS", async () => {
+  withRequestPacing.mock.resetCalls();
+  shopifyClients.length = 0;
+
+  await customerSyncHandler("demo.myshopify.com", "token", "key", 1);
+
+  assert.deepEqual(
+    withRequestPacing.mock.calls.map((call) => call.arguments),
+    [[CLIENT, { minIntervalMs: SYNC_MIN_REQUEST_INTERVAL_MS }]],
+  );
+  assert.ok(shopifyClients.length > 0);
+  assert.ok(shopifyClients.every((client) => client === PACED));
 });
