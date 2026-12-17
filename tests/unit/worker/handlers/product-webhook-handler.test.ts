@@ -15,6 +15,8 @@ const variant = {
 };
 
 const calls: string[] = [];
+// Arguments of every markProductVariantSyncResults call.
+const marks: unknown[][] = [];
 let defaultLanguageCode: string | null = null;
 let syncRows: unknown[] = [];
 let sendError: Error | null = null;
@@ -80,8 +82,9 @@ mock.module("../../../../app/services/delete-product-variant.service", {
 });
 mock.module("../../../../app/services/refresh-product-variant-sync-log.server", {
   namedExports: {
-    markProductVariantSyncResults: async () => {
+    markProductVariantSyncResults: async (...args: unknown[]) => {
       calls.push("markProductVariantSyncResults");
+      marks.push(args);
     },
     refreshProductVariantSyncLog: async () => {},
   },
@@ -135,6 +138,7 @@ const run = () =>
 
 beforeEach(() => {
   calls.length = 0;
+  marks.length = 0;
   defaultLanguageCode = null;
   syncRows = [];
   sendError = null;
@@ -156,6 +160,8 @@ for (const stored of [null, ""]) {
       "updateShop",
       "markProductVariantSyncResults",
     ]);
+    // R4: a webhook never counts retries (no options argument).
+    assert.equal(marks.at(-1)!.length, 3);
     assert.deepEqual(updateShop.mock.calls[0].arguments, [
       SHOP,
       { defaultLanguageCode: "uk", defaultCurrency: "UAH" },

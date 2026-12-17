@@ -62,6 +62,8 @@ mock.module("../../../app/config/constants", {
 mock.module("../../../app/config/redis", {
   namedExports: { bullmqConnection: {} },
 });
+const enqueueProductRetryTasks = mock.fn(async () => 3);
+const registerProductRetryCron = mock.fn(async () => {});
 const takeMarketSyncScope = mock.fn<(shop: string) => Promise<string | null>>(
   async () => null,
 );
@@ -69,14 +71,17 @@ mock.module("../../../app/services/queue", {
   namedExports: {
     DB_CLEANER_CRON_JOB_NAME: "db-cleaner-tick",
     MARKET_SYNC_CRON_JOB_NAME: "market-sync-tick",
+    PRODUCT_RETRY_CRON_JOB_NAME: "product-retry-tick",
     PRODUCT_RETRY_QUEUE_NAME: "product-retry",
     PRODUCT_WEBHOOK_QUEUE_NAME: "product-webhook",
     SHOP_PUBLIC_KEY_QUEUE_NAME: "shop-public-key",
     WEBHOOK_EVENT_QUEUE_NAME: "webhook-events",
     enqueueMarketSyncTaskForShopUrl: async () => 0,
     enqueueMarketSyncTasks: async () => 0,
+    enqueueProductRetryTasks,
     registerDbCleanerCron: async () => {},
     registerMarketSyncCron: async () => {},
+    registerProductRetryCron,
     takeMarketSyncScope,
   },
 });
@@ -229,13 +234,25 @@ test("db-cleaner-tick deletes expired EventData and TmpMarketSync rows older tha
   assert.ok(cutoff >= before - day && cutoff <= after - day);
 });
 
+test("product retry cron: registered on start; only product-retry-tick queues the shops", async () => {
+  assert.equal(registerProductRetryCron.mock.callCount(), 1);
+  enqueueProductRetryTasks.mock.resetCalls();
+
+  await processors.get("cron-jobs")!({ name: "market-sync-tick", data: {} });
+  await processors.get("cron-jobs")!({ name: "db-cleaner-tick", data: {} });
+  assert.equal(enqueueProductRetryTasks.mock.callCount(), 0);
+
+  await processors.get("cron-jobs")!({ name: "product-retry-tick", data: {} });
+  assert.equal(enqueueProductRetryTasks.mock.callCount(), 1);
+});
+
 test("MARKET_SYNC_MAX_CONCURRENT_SHOPS (10) limits only the data-sync-market worker", () => {
   assert.equal(constants.MARKET_SYNC_MAX_CONCURRENT_SHOPS, 10);
   assert.deepEqual(Object.fromEntries(concurrencies), {
     "cron-jobs": 1,
     "data-sync": 10,
     "data-sync-market": 7,
-    "product-retry": 1,
+    "product-retry": 2,
     "product-webhook": 1,
     "shop-public-key": 5,
     "token-migration": 5,
@@ -257,6 +274,8 @@ test("product-retry job: a job restarted after a stall is resumed; 3 stalls are 
     ],
   );
   assert.equal(maxStalledCounts.get("product-retry"), 3);
+  // Two shops at a time.
+  assert.equal(concurrencies.get("product-retry"), 2);
 });
 
 test("product-retry job: the failed event goes to onProductRetryJobFailed", () => {

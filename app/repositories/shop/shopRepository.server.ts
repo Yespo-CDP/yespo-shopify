@@ -85,4 +85,10 @@ export default interface ShopRepository {
    * Used by the seeding script to enqueue a job per shop.
    */
   getShopUrlsWithoutPublicApiKey(): Promise<{ shopUrl: string }[]>;
+
+  /**
+   * Returns the id and URL of every active shop with product sync enabled and
+   * an API key. Used by the daily product retry cron to enqueue a job per shop.
+   */
+  getShopsForProductRetry(): Promise<{ id: number; shopUrl: string }[]>;
 }

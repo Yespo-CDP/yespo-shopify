@@ -94,9 +94,19 @@ export default interface ProductVariantSyncRepository {
    */
   countSyncedProductsByShop(shopId: number): Promise<number>;
 
+  /**
+   * Sets `syncFailed` of the shop's variants. `false` (Yespo accepted) also
+   * resets `retriesCount` to 0.
+   */
   setSyncFailed(
     shopId: number,
     variantIds: string[],
     syncFailed: boolean,
   ): Promise<void>;
+
+  /**
+   * Marks the shop's variants failed and adds 1 to their `retriesCount`
+   * (a Yespo rejection during product retry). An empty list does nothing.
+   */
+  markRetryFailed(shopId: number, variantIds: string[]): Promise<void>;
 }

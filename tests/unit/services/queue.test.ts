@@ -11,6 +11,7 @@ const added: {
 let shops: unknown[] = [];
 let addBulkCalls = 0;
 let shop: unknown = null;
+const schedulers: unknown[][] = [];
 const redisCalls: unknown[][] = [];
 let saddError: Error | null = null;
 let execResult: () => Promise<[Error | null, unknown][] | null> = async () => [];
@@ -36,6 +37,9 @@ mock.module("bullmq", {
       ) {
         addBulkCalls++;
         for (const job of jobs) added.push({ queue: this.name, ...job });
+      }
+      async upsertJobScheduler(...args: unknown[]) {
+        schedulers.push([this.name, ...args]);
       }
     },
   },
@@ -73,6 +77,7 @@ mock.module("../../../app/repositories/repositories.server", {
       getShopsForMarketSync: async () => shops,
       getShop: async () => shop,
       getShopUrlsWithoutPublicApiKey: async () => shops,
+      getShopsForProductRetry: async () => shops,
     },
     customerSyncLogRepository: {},
     orderSyncLogRepository: {},
@@ -83,10 +88,12 @@ mock.module("../../../app/repositories/repositories.server", {
 const {
   enqueueMarketSyncTaskForShopUrl,
   enqueueProductRetryJob,
+  enqueueProductRetryTasks,
   enqueueMarketSyncTasks,
   enqueueShopPublicKeys,
   enqueueTokenMigration,
   enqueueWebhookEvent,
+  registerProductRetryCron,
   takeMarketSyncScope,
 } = await import("../../../app/services/queue");
 
@@ -399,4 +406,64 @@ test("product retry job: own queue, one job per shop id, no retries, nothing kep
       },
     },
   ]);
+});
+
+test("product retry cron: scheduler at 01:00 UTC in the cron queue", async () => {
+  schedulers.length = 0;
+
+  await registerProductRetryCron();
+
+  assert.deepEqual(schedulers, [
+    [
+      "cron-jobs",
+      "product-retry-tick",
+      { pattern: "0 1 * * *" },
+      {
+        name: "product-retry-tick",
+        data: {},
+        opts: { removeOnComplete: 100, removeOnFail: 500 },
+      },
+    ],
+  ]);
+});
+
+test("product retry cron tick: one request, a job per shop with the cron's options and the job id per shop", async () => {
+  shops = [
+    { id: 1, shopUrl: "a.myshopify.com" },
+    { id: 2, shopUrl: "b.myshopify.com" },
+  ];
+
+  assert.equal(await enqueueProductRetryTasks(), 2);
+  assert.equal(addBulkCalls, 1);
+  // A job id already waiting or running is not added again by BullMQ.
+  assert.deepEqual(
+    added,
+    [
+      [1, "a.myshopify.com"],
+      [2, "b.myshopify.com"],
+    ].map(([shopId, shopUrl]) => ({
+      queue: "product-retry",
+      name: "product-retry",
+      data: {
+        shop: shopUrl,
+        shopId,
+        delayMs: 500,
+        includeSynced: false,
+        includeExhausted: false,
+      },
+      opts: {
+        jobId: `product-retry-${shopId}`,
+        attempts: 1,
+        removeOnComplete: true,
+        removeOnFail: true,
+      },
+    })),
+  );
+});
+
+test("product retry cron tick: no shops, nothing added", async () => {
+  shops = [];
+
+  assert.equal(await enqueueProductRetryTasks(), 0);
+  assert.equal(addBulkCalls, 0);
 });

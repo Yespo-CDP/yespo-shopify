@@ -9,6 +9,7 @@ const createRepository = () => {
     findFirst: mock.fn(async () => null),
     findMany: mock.fn(async () => []),
     upsert: mock.fn(async () => ({})),
+    updateMany: mock.fn(async () => ({ count: 0 })),
   };
   const repository = new ProductVariantSyncRepositoryImpl({
     productVariantSync,
@@ -78,6 +79,40 @@ test("variant ids of a shop: all rows, or only rows created before a time", asyn
         {
           where: { shopId: 7, createdAt: { lt: createdBefore } },
           select: { variantId: true },
+        },
+      ],
+    ],
+  );
+});
+
+test("setSyncFailed: false also resets retriesCount, true leaves it", async () => {
+  const { repository, productVariantSync } = createRepository();
+
+  await repository.setSyncFailed(7, ["a"], false);
+  await repository.setSyncFailed(7, ["b"], true);
+
+  assert.deepEqual(
+    productVariantSync.updateMany.mock.calls.map((call) => call.arguments),
+    [
+      [{ where: { shopId: 7, variantId: { in: ["a"] } }, data: { syncFailed: false, retriesCount: 0 } }],
+      [{ where: { shopId: 7, variantId: { in: ["b"] } }, data: { syncFailed: true } }],
+    ],
+  );
+});
+
+test("markRetryFailed: marks failed and adds 1 to retriesCount; an empty list writes nothing", async () => {
+  const { repository, productVariantSync } = createRepository();
+
+  await repository.markRetryFailed(7, []);
+  await repository.markRetryFailed(7, ["a", "b"]);
+
+  assert.deepEqual(
+    productVariantSync.updateMany.mock.calls.map((call) => call.arguments),
+    [
+      [
+        {
+          where: { shopId: 7, variantId: { in: ["a", "b"] } },
+          data: { syncFailed: true, retriesCount: { increment: 1 } },
         },
       ],
     ],

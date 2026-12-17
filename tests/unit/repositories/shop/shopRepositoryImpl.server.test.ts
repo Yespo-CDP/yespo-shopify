@@ -125,3 +125,16 @@ test("getShopUrlsWithoutPublicApiKey: active shops without a key, only shopUrl",
   });
   assert.deepEqual(shops, rows);
 });
+
+test("getShopsForProductRetry: active shops with product sync and a key, only id and shopUrl", async () => {
+  const rows = [{ id: 1, shopUrl: "a.myshopify.com" }];
+  const { repository, shop } = createRepository(rows);
+
+  const shops = await repository.getShopsForProductRetry();
+
+  assert.deepEqual(shop.findMany.mock.calls[0].arguments[0], {
+    where: { active: true, isProductVariantSyncEnabled: true, apiKey: { not: null } },
+    select: { id: true, shopUrl: true },
+  });
+  assert.deepEqual(shops, rows);
+});

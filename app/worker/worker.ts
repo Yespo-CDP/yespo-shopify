@@ -31,13 +31,16 @@ import {
   DB_CLEANER_CRON_JOB_NAME,
   enqueueMarketSyncTaskForShopUrl,
   enqueueMarketSyncTasks,
+  enqueueProductRetryTasks,
   MARKET_SYNC_CRON_JOB_NAME,
+  PRODUCT_RETRY_CRON_JOB_NAME,
   PRODUCT_RETRY_QUEUE_NAME,
   type ProductRetryJobData,
   PRODUCT_WEBHOOK_QUEUE_NAME,
   type ProductWebhookJobData,
   registerDbCleanerCron,
   registerMarketSyncCron,
+  registerProductRetryCron,
   SHOP_PUBLIC_KEY_QUEUE_NAME,
   takeMarketSyncScope,
   WEBHOOK_EVENT_QUEUE_NAME,
@@ -66,6 +69,7 @@ console.log("===RUN WORKER===");
 
 await registerMarketSyncCron();
 await registerDbCleanerCron();
+await registerProductRetryCron();
 
 const cronWorker = new Worker(
   "cron-jobs",
@@ -83,6 +87,11 @@ const cronWorker = new Worker(
         new Date(Date.now() - TMP_MARKET_SYNC_TTL_MS),
       );
       console.log(`Stale TmpMarketSync rows cleaned: ${staleTmpRows}`);
+    }
+
+    if (job.name === PRODUCT_RETRY_CRON_JOB_NAME) {
+      const enqueued = await enqueueProductRetryTasks();
+      console.log(`Product retry cron tick: enqueued ${enqueued} shop(s)`);
     }
   },
   {
@@ -281,10 +290,12 @@ const productWebhookWorker = new Worker<ProductWebhookJobData>(
   },
 );
 
-// Product retry (resync:failed-products --mode=retry): one shop at a time per
-// worker process. A run cut by a deploy or a dyno restart (SIGKILL after 30 s)
-// stalls and is picked up again after the start; the handler goes on with what
-// is left. The 4th stall over the job's life fails it, see the "failed" listener.
+// Product retry (resync:failed-products --mode=retry and the daily cron): two
+// shops at a time per worker process; one shop never runs twice at once (job
+// id per shop), and Shopify limits are per shop. A run cut by a deploy or a
+// dyno restart (SIGKILL after 30 s) stalls and is picked up again after the
+// start; the handler goes on with what is left. The 4th stall over the job's
+// life fails it, see the "failed" listener.
 const productRetryWorker = new Worker<ProductRetryJobData>(
   PRODUCT_RETRY_QUEUE_NAME,
   async (job) => {
@@ -295,7 +306,7 @@ const productRetryWorker = new Worker<ProductRetryJobData>(
   },
   {
     connection: bullmqConnection,
-    concurrency: 1,
+    concurrency: 2,
     maxStalledCount: 3,
   },
 );

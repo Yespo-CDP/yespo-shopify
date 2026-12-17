@@ -792,21 +792,37 @@ heroku run "npm run resync:failed-products -- a.myshopify.com,b.com" -a <app>
 - does not queue a market sync: new variants get their market prices from the next daily market sync cron;
 - does not delete from Yespo the variants created after the run started (for example by product webhooks during a long run). A product that became active or published during the run, after its page was read, may still be treated as deleted, the same as in the full sync;
 - pauses between Shopify Admin requests: at least `--delay-ms` (default 500) after the previous request, and longer while the shop's request bucket (`extensions.cost.throttleStatus`, shared with the other jobs of the shop) holds less than 1 000 points;
-- by default sends a variant only when it has no `ProductVariantSync` row or its row is `syncFailed = true`; a row Yespo accepted is skipped whatever its dates, and a product whose variants are all accepted is skipped without requesting its translations. `--include-synced` sends every variant.
+- by default sends a variant only when it has no `ProductVariantSync` row or its row is `syncFailed = true` with `retriesCount` below 3; a row Yespo accepted is skipped whatever its dates, and a product with no variant to send is skipped without requesting its translations. `--include-synced` sends every variant, including the exhausted ones;
+- counts the attempts: each variant Yespo rejects (or leaves out of its answer) gets `retriesCount + 1`. A variant with `syncFailed = true` and `retriesCount >= 3` is exhausted: retry and the daily cron no longer send it and count it in `failed`. A request that throws (network, 5xx, timeout) does not change the counter, and neither does a run restarted after a deploy or a dyno restart (it only resets accepted variants), so the nightly cron adds at most 1 per variant per night (a manual retry is a run of its own). `retriesCount` goes back to 0 whenever Yespo accepts the variant, in any path (a product webhook, the full sync, retry). Webhooks, the full sync and `--mode=resync` neither check the limit nor add to the counter (an acceptance there still resets it to 0);
+- `--include-exhausted` also sends the exhausted variants (accepted ones are still skipped). A new rejection makes their counter 4, 5…, an acceptance resets it to 0. Unlike `--mode=resync`, which queues a webhook job for every product with `syncFailed = true`, ignores the limit and never adds to the counter (an acceptance resets it to 0), this runs the full retry with the counter. Only the script has this flag; the daily cron never sends exhausted variants;
+- reads the shop again before each page of products, right before sending a page, after sending it, and when a page fails, and stops when the product sync is disabled, the shop is inactive or its API key is gone or changed (for example, the merchant disconnected the account or uninstalled the app). After a stop nothing more is sent, orphans are not deleted and no event goes to Yespo; the log becomes `COMPLETE` with the counters so far only if it still exists, so a log deleted by a disconnect or an uninstall is not created again. The result is `cancelled` (`[product-retry] <shop>: stopped — sync disabled or account changed`).
 
 ```bash
 heroku run "npm run resync:failed-products -- --mode=retry newbornk.com,maxidepot.de" -a <app>
 heroku run "npm run resync:failed-products -- --mode=retry --delay-ms=1000 --include-synced newbornk.com" -a <app>
+heroku run "npm run resync:failed-products -- --mode=retry --include-exhausted newbornk.com" -a <app>
 ```
 
 Or in the Heroku Dashboard: More → Run console → `npm run resync:failed-products -- --mode=retry newbornk.com,maxidepot.de`. The script only queues the jobs and ends in seconds.
 
-- Statuses per shop: `enqueued`, `already_queued` (a job of the shop is waiting or running; the script prints its `--delay-ms`/`--include-synced`, the new flags are not applied), `not_found`, `inactive`, `sync_disabled`, `no_api_key`, `in_progress` (another sync of the shop is running). The exit code is 1 if any shop is not `enqueued` or `already_queued`. `--delay-ms` and `--include-synced` are accepted only with `--mode=retry`.
+- Statuses per shop: `enqueued`, `already_queued` (a job of the shop is waiting or running; the script prints its `--delay-ms`/`--include-synced`/`--include-exhausted`, the new flags are not applied), `not_found`, `inactive`, `sync_disabled`, `no_api_key`, `in_progress` (another sync of the shop is running). The exit code is 1 if any shop is not `enqueued` or `already_queued`. `--delay-ms`, `--include-synced` and `--include-exhausted` are accepted only with `--mode=retry`.
+- If the shop's job from the daily cron is still waiting or running (from 01:00 UTC), a manual run gives `already_queued` and its flags, for example `--include-exhausted`, are not applied. Run the script again after that job ends (its result line in the worker logs).
 - Progress: `heroku logs --tail -a <app> --dyno worker` (lines `[product-retry]`: one per page of 50 products, and the result of the job) and the sync counters in the admin. Watch it with `--tail` while it runs: Cedar keeps only the last 1 500 log lines, Fir keeps no history.
 - A job the worker gave up when it started (for example, the merchant pressed Enable while it waited, so the log is `IN_PROGRESS`, or the shop has no offline session) shows only in the worker logs.
-- Shops are synced one at a time, as long as there is one `worker` dyno.
+- Two shops are synced at a time, as long as there is one `worker` dyno.
 - A deploy or the daily restart of the worker cuts a running sync (the worker exits with R12 after 30 s; this is expected). The job is picked up again after the start and goes on by itself: by default this is cheap, because the variants Yespo already accepted are skipped; with `--include-synced` it starts over. The 4th cut over the life of the job ends it with `ERROR`; run the script again.
-- A log stuck in `IN_PROGRESS` (for example after a Redis or database failure) blocks both modes. To clear it, the merchant disables and enables the product sync, or set the shop's `ProductVariantSyncLog` row to `ERROR` by hand.
+- An `IN_PROGRESS` log not updated for more than 24 hours (`PRODUCT_RETRY_STALE_LOG_MS`) is treated as left by a crashed sync: retry (the script and the cron) goes on instead of `in_progress`. A running sync updates the log after every page.
+- A log stuck in `IN_PROGRESS` (for example after a Redis or database failure) blocks `--mode=resync`, and retry for up to 24 hours (see above). To clear it, the merchant disables and enables the product sync, or set the shop's `ProductVariantSyncLog` row to `ERROR` by hand.
+
+##### Daily product retry cron
+
+A daily BullMQ repeatable job (`cron-jobs` → `product-retry-tick`, `PRODUCT_RETRY_CRON_PATTERN = "0 1 * * *"`, 01:00 UTC, between the db-cleaner and the market sync) queues the retry mode above for every shop with `active = true`, product sync enabled and an API key, with `--delay-ms=500` and without `--include-synced`/`--include-exhausted`. The scheduler is registered on worker startup via `registerProductRetryCron()`. Requires the `worker` process and Redis.
+
+- The `product-retry` queue runs two shops at a time, for the cron and the script alike. A shop whose job from the day before is still waiting or running keeps it (one job per shop); a shop whose log is `IN_PROGRESS` (another sync) is skipped by the job (`in_progress`).
+- The merchant sees the product sync as in progress while the shop's run goes on, then `COMPLETE` with the counters; exhausted variants are counted as failed.
+- Every run also deletes from Yespo the variants no longer in Shopify (orphans), as the full sync does.
+- If the merchant disables and enables the product sync while the shop's nightly run is going on, the run keeps the log `IN_PROGRESS`, so Enable does not start a full sync, and the run goes on when it sees the sync enabled again. Changes made while the sync was disabled reach Yespo with the next webhook of each product, or with a manual `--mode=retry --include-synced` after the run ends.
+- Check it: `heroku logs --tail -a <app> --dyno worker`, lines `Product retry cron tick: enqueued N shop(s)` and `[product-retry]`.
 
 ### APP Inbox
 **Purpose:** Allows you to change the script initialization mode from or to [App Inbox](https://docs.esputnik.com/docs/app-inbox-setting-up)
@@ -1128,7 +1144,8 @@ heroku create your-app-name
 3. Add [PostgreSQL](https://devcenter.heroku.com/articles/heroku-postgresql):
   - Use the Heroku Postgres add-on
   - Recommended: A plan with at least 10 GB storage
-4. Ensure the Procfile is present. The repository already includes one, so no action should be needed here. It defines two processes:
+4. Ensure the Procfile is present. The repository already includes one, so no action should be needed here. It defines a release command and two processes:
+   - `release: npx prisma migrate deploy` – Heroku runs it on every deploy before the new web and worker dynos start, so the worker never runs new code on the old schema. If it fails, the release is not deployed.
    - `web: npm run build && npm run setup && (npm run migrate:tokens || true) && (npm run seed:shop-keys || true) && npm run start`. On every start the web process applies database migrations and runs `migrate:tokens`, which enqueues a token-migration job per shop. The worker then exchanges a non-expiring offline token for an expiring one; shops already migrated are skipped. Then `seed:shop-keys` enqueues a job per active shop without a key for [signed storefront requests](#signed-storefront-requests). Each of the two scripts gives up after 15 seconds (for example, while Redis is unavailable), and if either fails, the web process still starts; the next start enqueues the jobs again.
    - `worker: npm run worker` – the BullMQ worker. Make sure a worker dyno is running, for example `heroku ps:scale worker=1`.
 5. Commit your changes and push to Heroku:

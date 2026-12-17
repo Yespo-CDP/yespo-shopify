@@ -124,6 +124,22 @@ export const MARKET_SYNC_CRON_PATTERN = "0 3 * * *";
  */
 export const DB_CLEANER_CRON_PATTERN = "0 0 * * *";
 
+/** Daily product retry of every shop with product sync — 01:00 UTC, between db-cleaner and market sync. */
+export const PRODUCT_RETRY_CRON_PATTERN = "0 1 * * *";
+
+/** Failed sends (Yespo rejections) after which product retry stops sending a variant. */
+export const PRODUCT_SYNC_MAX_RETRIES = 3;
+
+/** Pause between Shopify Admin requests for retry jobs (cron and the script default). */
+export const PRODUCT_RETRY_DEFAULT_DELAY_MS = 500;
+
+/**
+ * An IN_PROGRESS product sync log older than this is treated as left by a
+ * crashed sync: product retry (cron and script) goes on instead of waiting.
+ * A running sync writes the log after every page.
+ */
+export const PRODUCT_RETRY_STALE_LOG_MS = 24 * 60 * 60 * 1000;
+
 /**
  * The DB cleaner cron deletes TmpMarketSync rows older than this. A market
  * sync deletes its own staging rows when a batch ends, so older rows are left
