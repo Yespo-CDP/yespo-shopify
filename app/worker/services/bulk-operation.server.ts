@@ -2,6 +2,7 @@ import type { GraphQLClient } from "@shopify/graphql-client";
 
 import { sendLogEvent } from "~/api/send-log-event";
 import { EVENT_MESSAGES } from "~/config/constants";
+import { ShopifyThrottledError } from "./shopify-throttled-error";
 
 interface BulkOperationRunResponse {
   bulkOperationRunQuery?: {
@@ -112,8 +113,9 @@ export async function waitForBulkOperation({
   domain?: string;
 }): Promise<{ url: string | null; objectCount: number }> {
   for (let attempt = 0; attempt < MAX_POLL_ATTEMPTS; attempt++) {
-    const response = await client.request(
-      `query bulkOperationById($id: ID!) {
+    const response = await client
+      .request(
+        `query bulkOperationById($id: ID!) {
         bulkOperation(id: $id) {
           id
           status
@@ -122,8 +124,15 @@ export async function waitForBulkOperation({
           objectCount
         }
       }`,
-      { variables: { id: bulkOperationId } },
-    );
+        { variables: { id: bulkOperationId } },
+      )
+      // A throttled poll is not a failed operation: the bulk keeps running in
+      // Shopify, and failing the job would start a new one on its retry. The
+      // missing operation below waits and polls again.
+      .catch((error) => {
+        if (error instanceof ShopifyThrottledError) return null;
+        throw error;
+      });
 
     const operation = (response?.data as BulkOperationByIdResponse)
       ?.bulkOperation;

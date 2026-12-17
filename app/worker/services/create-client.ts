@@ -7,6 +7,7 @@ import {
 
 import { apiVersion } from "~/shopify.server";
 import type { OfflineTokenManager } from "./offline-token-manager";
+import { ShopifyThrottledError } from "./shopify-throttled-error";
 
 // Shopify recommends a 1 s backoff; also used when the response has no cost.
 const THROTTLE_MIN_WAIT_MS = 1_000;
@@ -33,6 +34,9 @@ const WEB_THROTTLE = { retries: 1, maxWaitMs: 2_000 };
  * A request throttled by Shopify (`THROTTLED`) is repeated after a pause:
  * up to 3 times with pauses up to 10 s with a token manager, once with a
  * pause up to 2 s without it (webhook handlers must answer within 5 s).
+ * When the repeats are used up, a client with a token manager throws
+ * `ShopifyThrottledError` instead of returning the throttled response, so a
+ * job never takes it for empty data; without one the response is returned.
  * @returns {GraphQLClient} New shopify graphql client GraphQLClient.
  *
  * @example
@@ -72,7 +76,13 @@ export const createClient = ({
       tokenManager?.throwIfStopped();
 
       const waitMs = throttleWaitMs(response, throttle.maxWaitMs);
-      if (waitMs === null || attempt >= throttle.retries) return response;
+      if (waitMs === null) return response;
+      if (attempt >= throttle.retries) {
+        if (tokenManager) {
+          throw new ShopifyThrottledError(shop, throttle.retries);
+        }
+        return response;
+      }
       console.warn(`Shopify THROTTLED for ${shop}, retrying in ${waitMs} ms`);
       await new Promise((resolve) => setTimeout(resolve, waitMs));
     }

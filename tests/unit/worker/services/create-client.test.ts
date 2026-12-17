@@ -33,6 +33,10 @@ const { createOfflineTokenManager } = await import(
   "../../../../app/worker/services/offline-token-manager"
 );
 
+const { ShopifyThrottledError } = await import(
+  "../../../../app/worker/services/shopify-throttled-error"
+);
+
 const QUERY = "query { shop { name } }";
 
 /**
@@ -298,7 +302,9 @@ for (const withTokenManager of [false, true]) {
   });
 }
 
-test("with a token manager returns THROTTLED as an error after 3 repeats", async () => {
+// Was "returns THROTTLED as an error": a job client now throws instead, so a
+// job never reads the throttled response as empty data.
+test("with a token manager throws ShopifyThrottledError after 3 repeats", async () => {
   const { requests, pauses, restore } = mockShopifyBodies([
     { errors: throttled.errors },
     { errors: throttled.errors },
@@ -313,12 +319,12 @@ test("with a token manager returns THROTTLED as an error after 3 repeats", async
     tokenManager: createOfflineTokenManager(SHOP),
   });
 
-  const response = await client.request(QUERY, VARIABLES);
-
-  assert.equal(
-    response.errors?.graphQLErrors?.[0]?.extensions?.code,
-    "THROTTLED",
-  );
+  await assert.rejects(client.request(QUERY, VARIABLES), (error) => {
+    assert.ok(error instanceof ShopifyThrottledError);
+    assert.equal(error.shop, SHOP);
+    assert.equal(error.repeats, 3);
+    return true;
+  });
   assert.equal(requests.length, 4);
   // No cost data in the response: the minimal pause.
   assert.deepEqual(pauses, [1000, 1000, 1000]);
@@ -363,6 +369,33 @@ test("does not repeat on errors other than THROTTLED", async () => {
   assert.equal(
     response.errors?.graphQLErrors?.[0]?.extensions?.code,
     "MAX_COST_EXCEEDED",
+  );
+  assert.equal(requests.length, 1);
+  assert.deepEqual(pauses, []);
+  restore();
+});
+
+test("with a token manager returns errors other than THROTTLED", async () => {
+  const { requests, pauses, restore } = mockShopifyBodies([
+    {
+      errors: [
+        { message: "Access denied", extensions: { code: "ACCESS_DENIED" } },
+      ],
+    },
+    shopData,
+  ]);
+  getOfflineAccessToken.mock.mockImplementation(async () => "fresh");
+  const client = createClient({
+    shop: SHOP,
+    accessToken: "static",
+    tokenManager: createOfflineTokenManager(SHOP),
+  });
+
+  const response = await client.request(QUERY, VARIABLES);
+
+  assert.equal(
+    response.errors?.graphQLErrors?.[0]?.extensions?.code,
+    "ACCESS_DENIED",
   );
   assert.equal(requests.length, 1);
   assert.deepEqual(pauses, []);
