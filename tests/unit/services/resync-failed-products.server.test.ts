@@ -67,6 +67,7 @@ mock.module("../../../app/services/queue", {
 
 const { parseScriptArgs, parseShopDomains, queueProductRetry, resyncFailedProducts } =
   await import("../../../app/services/resync-failed-products.server");
+const { PRODUCT_RETRY_DEFAULT_DELAY_MS } = await import("../../../app/config/constants");
 
 const okShop = (): Shop => ({
   id: 7,
@@ -225,22 +226,34 @@ test("skipped shops queue nothing", async () => {
   assert.deepEqual(events, []);
 });
 
-test("parseScriptArgs: defaults are resync mode, 500 ms, accepted variants skipped", () => {
+test("parseScriptArgs: defaults are resync mode, 500 ms, accepted and exhausted variants skipped", () => {
   assert.deepEqual(parseScriptArgs(["a.com,b.com"]), {
     mode: "resync",
     delayMs: 500,
     includeSynced: false,
+    includeExhausted: false,
     domains: ["a.com", "b.com"],
   });
+  assert.equal(parseScriptArgs(["a.com"]).delayMs, PRODUCT_RETRY_DEFAULT_DELAY_MS);
   assert.deepEqual(parseScriptArgs(["--mode=resync", "a.com"]).mode, "resync");
 });
 
 test("parseScriptArgs: retry mode with its flags; domains from several arguments", () => {
   assert.deepEqual(
     parseScriptArgs(["--mode=retry", "a.com,", "--delay-ms=0", "B.com", "--include-synced"]),
-    { mode: "retry", delayMs: 0, includeSynced: true, domains: ["a.com", "b.com"] },
+    {
+      mode: "retry",
+      delayMs: 0,
+      includeSynced: true,
+      includeExhausted: false,
+      domains: ["a.com", "b.com"],
+    },
   );
   assert.deepEqual(parseScriptArgs(["--mode=retry", "--delay-ms=1500", "a.com"]).delayMs, 1500);
+  assert.equal(
+    parseScriptArgs(["--mode=retry", "--include-exhausted", "a.com"]).includeExhausted,
+    true,
+  );
 });
 
 test("parseScriptArgs: unknown flags, invalid values and retry flags in resync mode throw", () => {
@@ -254,12 +267,14 @@ test("parseScriptArgs: unknown flags, invalid values and retry flags in resync m
     ["--delay-ms=500", "a.com"],
     ["--include-synced", "a.com"],
     ["--mode=resync", "--include-synced", "a.com"],
+    ["--include-exhausted", "a.com"],
+    ["--mode=resync", "--include-exhausted", "a.com"],
   ]) {
     assert.throws(() => parseScriptArgs(argv), Error, argv.join(" "));
   }
 });
 
-const RETRY_OPTIONS = { delayMs: 500, includeSynced: false };
+const RETRY_OPTIONS = { delayMs: 500, includeSynced: false, includeExhausted: false };
 const retries = () => events.filter(([kind]) => kind === "retry");
 
 test("queueProductRetry: queues one job with the shop, its id and the options", async () => {
@@ -269,16 +284,21 @@ test("queueProductRetry: queues one job with the shop, its id and the options", 
   const result = await queueProductRetry("newbornk.com", {
     delayMs: 750,
     includeSynced: true,
+    includeExhausted: true,
   });
 
   assert.deepEqual(result, { shopUrl: SHOP_URL, status: "enqueued" });
   assert.deepEqual(events, [
-    ["retry", { shop: SHOP_URL, shopId: 7, delayMs: 750, includeSynced: true }],
+    [
+      "retry",
+      { shop: SHOP_URL, shopId: 7, delayMs: 750, includeSynced: true, includeExhausted: true },
+    ],
   ]);
 });
 
 test("queueProductRetry: skipped shops queue nothing", async () => {
-  const updatedAt = new Date("2026-12-01T00:00:00Z");
+  // A minute ago: a sync that is still running.
+  const updatedAt = new Date(Date.now() - 60_000);
   const cases: [() => void, Record<string, unknown>][] = [
     [() => (shopByUrl = null), { status: "not_found" }],
     [() => (shopByUrl!.active = false), { shopUrl: SHOP_URL, status: "inactive" }],
@@ -308,7 +328,13 @@ for (const state of ["waiting", "delayed", "active", "waiting-children"]) {
     retryJobs = {
       "product-retry-7": {
         state,
-        data: { shop: SHOP_URL, shopId: 7, delayMs: 1000, includeSynced: true },
+        data: {
+          shop: SHOP_URL,
+          shopId: 7,
+          delayMs: 1000,
+          includeSynced: true,
+          includeExhausted: true,
+        },
       },
     };
     log = { status: "IN_PROGRESS", updatedAt: null };
@@ -316,11 +342,26 @@ for (const state of ["waiting", "delayed", "active", "waiting-children"]) {
     assert.deepEqual(await queueProductRetry(SHOP_URL, RETRY_OPTIONS), {
       shopUrl: SHOP_URL,
       status: "already_queued",
-      queued: { delayMs: 1000, includeSynced: true },
+      queued: { delayMs: 1000, includeSynced: true, includeExhausted: true },
     });
     assert.deepEqual(retries(), []);
   });
 }
+
+test("queueProductRetry: an already_queued job without includeExhausted (queued before it existed) reports false", async () => {
+  retryJobs = {
+    "product-retry-7": {
+      state: "waiting",
+      data: { shop: SHOP_URL, shopId: 7, delayMs: 500, includeSynced: false },
+    },
+  };
+
+  assert.deepEqual((await queueProductRetry(SHOP_URL, RETRY_OPTIONS)).queued, {
+    delayMs: 500,
+    includeSynced: false,
+    includeExhausted: false,
+  });
+});
 
 test("queueProductRetry: a finished job of the shop does not block a new one", async () => {
   retryJobs = { "product-retry-7": { state: "completed", data: {} } };
@@ -337,5 +378,19 @@ test("queueProductRetry: the same shop by two domains in one run gives one job",
 
   assert.equal(first.status, "enqueued");
   assert.equal(second.status, "already_queued");
+  assert.equal(retries().length, 1);
+});
+
+test("queueProductRetry: an IN_PROGRESS log written exactly 24 h ago blocks, an older one is stale and queues", async (t) => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const day = 24 * 60 * 60 * 1000;
+
+  log = { status: "IN_PROGRESS", updatedAt: new Date(now - day) };
+  assert.equal((await queueProductRetry(SHOP_URL, RETRY_OPTIONS)).status, "in_progress");
+  assert.deepEqual(retries(), []);
+
+  log = { status: "IN_PROGRESS", updatedAt: new Date(now - day - 1) };
+  assert.equal((await queueProductRetry(SHOP_URL, RETRY_OPTIONS)).status, "enqueued");
   assert.equal(retries().length, 1);
 });

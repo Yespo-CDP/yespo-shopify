@@ -9,6 +9,7 @@ import {
 import { updateProductVariants } from "~/api/update-product-variants";
 import { deleteProductVariants } from "~/api/delete-product-variants";
 import { createClient } from "../services/create-client";
+import { withRequestPacing } from "../services/shopify-request-pacing";
 import type { OfflineTokenManager } from "../services/offline-token-manager";
 import { getProducts } from "../services/get-products";
 import { getProductVariantsCount } from "../services/get-product-variants-count";
@@ -23,7 +24,7 @@ import {
   type ProductTranslationsResult,
 } from "../services/get-product-translations";
 import { sendLogEvent } from "~/api/send-log-event";
-import { EVENT_MESSAGES } from "~/config/constants";
+import { EVENT_MESSAGES, SYNC_MIN_REQUEST_INTERVAL_MS } from "~/config/constants";
 import { markProductVariantSyncResults } from "~/services/refresh-product-variant-sync-log.server";
 
 const PRODUCTS_CHUNK_SIZE = 50;
@@ -46,7 +47,10 @@ export const productSyncHandler = async (
 ) => {
   console.log(`⏳ Synchronizing products start for ${shop}`);
 
-  const client = createClient({ shop, accessToken, tokenManager });
+  const client = withRequestPacing(
+    createClient({ shop, accessToken, tokenManager }),
+    { minIntervalMs: SYNC_MIN_REQUEST_INTERVAL_MS },
+  );
   const variantsCount = await getProductVariantsCount({ client });
 
   const shopData = await shopRepository.getShop(shop);

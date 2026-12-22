@@ -5,6 +5,8 @@ import type {
   ProductTranslationCategory,
 } from "~/@types/product";
 import { attachLocalizedTaxonomyCategories } from "~/worker/services/get-localized-taxonomy-category";
+import { OfflineTokenStoppedError } from "./offline-token-stopped-error";
+import { ShopifyThrottledError } from "./shopify-throttled-error";
 
 const MAX_DESCRIPTION_LENGTH = 9500;
 
@@ -361,6 +363,13 @@ export const getProductTranslations = async ({
 
     return { product: productResult, variants: variantResult };
   } catch (error) {
+    // The job fails instead of going on without this data.
+    if (
+      error instanceof ShopifyThrottledError ||
+      error instanceof OfflineTokenStoppedError
+    ) {
+      throw error;
+    }
     console.error(
       "[translations] Failed to fetch product translations:",
       error,

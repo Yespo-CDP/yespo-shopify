@@ -15,11 +15,13 @@ export function variantGidFromNumericId(productId: string): string {
  * Marks a sent batch in ProductVariantSync.
  * `syncFailed` becomes false only for variants Yespo explicitly accepted.
  * Rejected variants, and variants missing from `items`, stay failed.
+ * `options.countRetries` (product retry) also adds 1 to their `retriesCount`.
  */
 export async function markProductVariantSyncResults(
   shopId: number,
   sentNumericIds: string[],
   result?: Pick<ProductVariantsResponse, "items" | "summary">,
+  options?: { countRetries?: boolean },
 ): Promise<void> {
   const accepted = productIdsYespoAccepted(
     sentNumericIds,
@@ -35,7 +37,9 @@ export async function markProductVariantSyncResults(
 
   await Promise.all([
     productVariantSyncRepository.setSyncFailed(shopId, acceptedGids, false),
-    productVariantSyncRepository.setSyncFailed(shopId, failedGids, true),
+    options?.countRetries
+      ? productVariantSyncRepository.markRetryFailed(shopId, failedGids)
+      : productVariantSyncRepository.setSyncFailed(shopId, failedGids, true),
   ]);
 }
 

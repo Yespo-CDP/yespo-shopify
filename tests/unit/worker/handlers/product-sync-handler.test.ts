@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
+import { SYNC_MIN_REQUEST_INTERVAL_MS } from "../../../../app/config/constants";
 
 const SHOPIFY_UPDATED_AT = "2026-01-02T00:00:00Z";
 const product = {
@@ -27,6 +28,15 @@ const request = async (query: string) =>
   query.includes("shopLocales") && !localesFail
     ? { data: { shopLocales } }
     : { errors: { message: "Shopify failed" } };
+const CLIENT = { request };
+// The paced client is a separate marker with the same `request` (getShopLanguages
+// is not mocked): the services must get it, not CLIENT.
+const PACED = { request, paced: true };
+const withRequestPacing = mock.fn<(client: unknown, options: unknown) => unknown>(
+  () => PACED,
+);
+// Clients the Shopify services received.
+const shopifyClients: unknown[] = [];
 const updateShop = mock.fn<(shop: string, data: unknown) => Promise<unknown>>(
   async () => ({}),
 );
@@ -77,11 +87,17 @@ mock.module("../../../../app/api/delete-product-variants", {
   namedExports: { deleteProductVariants: async () => acceptedDeleteIds },
 });
 mock.module("../../../../app/worker/services/create-client", {
-  namedExports: { createClient: () => ({ request }) },
+  namedExports: { createClient: () => CLIENT },
+});
+mock.module("../../../../app/worker/services/shopify-request-pacing", {
+  namedExports: { withRequestPacing },
 });
 mock.module("../../../../app/worker/services/get-products", {
   namedExports: {
-    getProducts: () => getProducts(),
+    getProducts: ({ client }: { client: unknown }) => {
+      shopifyClients.push(client);
+      return getProducts();
+    },
   },
 });
 mock.module("../../../../app/worker/services/get-product-variants-count", {
@@ -322,4 +338,18 @@ test("failed shop locales: a new shop syncs in English without translations", as
   assert.equal(getProductTranslations.mock.callCount(), 0);
   assert.equal(updateShop.mock.callCount(), 1);
   assert.equal(writeSyncLog.mock.calls.at(-1)?.arguments[0].status, "COMPLETE");
+});
+
+test("the product sync paces its Shopify client with SYNC_MIN_REQUEST_INTERVAL_MS", async () => {
+  withRequestPacing.mock.resetCalls();
+  shopifyClients.length = 0;
+
+  await run();
+
+  assert.deepEqual(
+    withRequestPacing.mock.calls.map((call) => call.arguments),
+    [[CLIENT, { minIntervalMs: SYNC_MIN_REQUEST_INTERVAL_MS }]],
+  );
+  assert.ok(shopifyClients.length > 0);
+  assert.ok(shopifyClients.every((client) => client === PACED));
 });

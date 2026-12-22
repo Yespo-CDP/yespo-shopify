@@ -192,4 +192,15 @@ export default class ShopRepositoryImpl implements IShopRepository {
       select: { shopUrl: true },
     });
   }
+
+  async getShopsForProductRetry(): Promise<{ id: number; shopUrl: string }[]> {
+    return this.database.shop.findMany({
+      where: {
+        active: true,
+        isProductVariantSyncEnabled: true,
+        apiKey: { not: null },
+      },
+      select: { id: true, shopUrl: true },
+    });
+  }
 }

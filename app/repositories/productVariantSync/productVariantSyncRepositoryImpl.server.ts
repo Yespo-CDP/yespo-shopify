@@ -185,7 +185,22 @@ export default class ProductVariantSyncRepositoryImpl
     if (variantIds.length === 0) return;
     await this.database.productVariantSync.updateMany({
       where: { shopId, variantId: { in: variantIds } },
-      data: { syncFailed },
+      data: syncFailed ? { syncFailed } : { syncFailed, retriesCount: 0 },
+    });
+  }
+
+  async markRetryFailed(shopId: number, variantIds: string[]): Promise<void> {
+    if (variantIds.length === 0) return;
+    await this.database.productVariantSync.updateMany({
+      where: { shopId, variantId: { in: variantIds } },
+      data: { syncFailed: true, retriesCount: { increment: 1 } },
+    });
+  }
+
+  async markProductSyncFailed(shopId: number, productId: string): Promise<void> {
+    await this.database.productVariantSync.updateMany({
+      where: { shopId, productId },
+      data: { syncFailed: true },
     });
   }
 }

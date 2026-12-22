@@ -1,4 +1,8 @@
 import {
+  PRODUCT_RETRY_DEFAULT_DELAY_MS,
+  PRODUCT_RETRY_STALE_LOG_MS,
+} from "~/config/constants";
+import {
   productVariantSyncLogRepository,
   productVariantSyncRepository,
   shopRepository,
@@ -138,14 +142,14 @@ export interface ScriptArgs {
   delayMs: number;
   /** Resend variants Yespo already accepted too (retry only). */
   includeSynced: boolean;
+  /** Resend variants that used up PRODUCT_SYNC_MAX_RETRIES too (retry only). */
+  includeExhausted: boolean;
   domains: string[];
 }
 
-const DEFAULT_DELAY_MS = 500;
-
 /**
  * Parses the arguments of `resync:failed-products`:
- * `[--mode=resync|retry] [--delay-ms=<int >= 0>] [--include-synced] domains...`.
+ * `[--mode=resync|retry] [--delay-ms=<int >= 0>] [--include-synced] [--include-exhausted] domains...`.
  * Other arguments are shop domains, comma-separated or separate.
  * Throws on an unknown flag, an invalid value, or a retry flag in resync mode.
  */
@@ -153,6 +157,7 @@ export function parseScriptArgs(argv: string[]): ScriptArgs {
   let mode: ScriptMode = "resync";
   let delayMs: number | undefined;
   let includeSynced: boolean | undefined;
+  let includeExhausted: boolean | undefined;
   const rest: string[] = [];
 
   for (const arg of argv) {
@@ -166,19 +171,27 @@ export function parseScriptArgs(argv: string[]): ScriptArgs {
       delayMs = Number(value);
     } else if (arg === "--include-synced") {
       includeSynced = true;
+    } else if (arg === "--include-exhausted") {
+      includeExhausted = true;
     } else {
       throw new Error(`Unknown argument ${arg}`);
     }
   }
 
-  if (mode === "resync" && (delayMs !== undefined || includeSynced)) {
-    throw new Error("--delay-ms and --include-synced need --mode=retry");
+  if (
+    mode === "resync" &&
+    (delayMs !== undefined || includeSynced || includeExhausted)
+  ) {
+    throw new Error(
+      "--delay-ms, --include-synced and --include-exhausted need --mode=retry",
+    );
   }
 
   return {
     mode,
-    delayMs: delayMs ?? DEFAULT_DELAY_MS,
+    delayMs: delayMs ?? PRODUCT_RETRY_DEFAULT_DELAY_MS,
     includeSynced: includeSynced ?? false,
+    includeExhausted: includeExhausted ?? false,
     domains: parseShopDomains(rest.join(",")),
   };
 }
@@ -198,7 +211,11 @@ export interface ProductRetryEnqueueResult {
   /** Product variant sync log update time, for "in_progress". */
   logUpdatedAt?: Date | null;
   /** For "already_queued": the parameters of the pending job, which are kept. */
-  queued?: { delayMs: number; includeSynced: boolean };
+  queued?: {
+    delayMs: number;
+    includeSynced: boolean;
+    includeExhausted: boolean;
+  };
 }
 
 /**
@@ -210,7 +227,7 @@ export interface ProductRetryEnqueueResult {
  */
 export async function queueProductRetry(
   domain: string,
-  options: { delayMs: number; includeSynced: boolean },
+  options: { delayMs: number; includeSynced: boolean; includeExhausted: boolean },
 ): Promise<ProductRetryEnqueueResult> {
   const shop =
     (await shopRepository.getShop(domain)) ??
@@ -231,16 +248,27 @@ export async function queueProductRetry(
     return {
       shopUrl,
       status: "already_queued",
-      queued: { delayMs: data.delayMs, includeSynced: data.includeSynced },
+      queued: {
+        delayMs: data.delayMs,
+        includeSynced: data.includeSynced,
+        includeExhausted: data.includeExhausted === true,
+      },
     };
   }
 
-  // Another sync (e.g. a data-sync after Enable) is running.
+  // Another sync (e.g. a data-sync after Enable) is running, unless its log
+  // was not written for PRODUCT_RETRY_STALE_LOG_MS, as in the handler.
   const log =
     await productVariantSyncLogRepository.getProductVariantSyncLogByShop(
       shopUrl,
     );
-  if (log?.status === "IN_PROGRESS") {
+  if (
+    log?.status === "IN_PROGRESS" &&
+    !(
+      log.updatedAt &&
+      Date.now() - log.updatedAt.getTime() > PRODUCT_RETRY_STALE_LOG_MS
+    )
+  ) {
     return { shopUrl, status: "in_progress", logUpdatedAt: log.updatedAt };
   }
 
@@ -249,6 +277,7 @@ export async function queueProductRetry(
     shopId: shop.id,
     delayMs: options.delayMs,
     includeSynced: options.includeSynced,
+    includeExhausted: options.includeExhausted,
   });
   return { shopUrl, status: "enqueued" };
 }

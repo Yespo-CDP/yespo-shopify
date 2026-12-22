@@ -1,4 +1,6 @@
 import type { GraphQLClient } from "@shopify/graphql-client";
+import { OfflineTokenStoppedError } from "./offline-token-stopped-error";
+import { ShopifyThrottledError } from "./shopify-throttled-error";
 
 interface ShopLocalesResponse {
   shopLocales: Array<{
@@ -15,6 +17,7 @@ interface ShopLocalesResponse {
  * Yespo fixes the site language by the first accepted request, so the stored
  * language wins over the current Shopify primary locale. When Shopify does not
  * return the locales, the stored language (or "en") is used without translations.
+ * A throttled request and a stopped job are thrown instead.
  *
  * @param client - Shopify GraphQL Admin API client
  * @param storedLanguageCode - `Shop.defaultLanguageCode`, null (or empty) until the first accepted request
@@ -56,6 +59,13 @@ export const getShopLanguages = async ({
 
     return { languageCode, secondaryLocales };
   } catch (error) {
+    // The job fails instead of going on without this data.
+    if (
+      error instanceof ShopifyThrottledError ||
+      error instanceof OfflineTokenStoppedError
+    ) {
+      throw error;
+    }
     console.error(
       "[locales] Failed to fetch shop locales:",
       error instanceof Error ? error.message : error,

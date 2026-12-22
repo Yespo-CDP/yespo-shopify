@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
+import { SYNC_MIN_REQUEST_INTERVAL_MS } from "../../../../app/config/constants";
 
 const SHOP_URL = "demo.myshopify.com";
 const SHOPIFY_UPDATED_AT = "2026-01-02T00:00:00Z";
@@ -26,10 +27,22 @@ const product = (id: number, variantIds: string[], hasNextPage = false) => ({
   },
 });
 type Product = ReturnType<typeof product>;
-type Row = { variantId: string; syncFailed: boolean; syncedTagKeys: string[]; updatedAt: Date };
-const row = (variantId: string, syncFailed: boolean, updatedAt = OLDER): Row => ({
+type Row = {
+  variantId: string;
+  syncFailed: boolean;
+  retriesCount: number;
+  syncedTagKeys: string[];
+  updatedAt: Date;
+};
+const row = (
+  variantId: string,
+  syncFailed: boolean,
+  updatedAt = OLDER,
+  retriesCount = 0,
+): Row => ({
   variantId,
   syncFailed,
+  retriesCount,
   syncedTagKeys: ["old"],
   updatedAt,
 });
@@ -73,7 +86,9 @@ const recordShopify = (name: string, args: object) => {
 let shop: Shop | null = okShop();
 // getShop answers from here first (one per read), then `shop`.
 let shopReads: (Shop | null)[] = [];
-let log: { status: string } | null = null;
+// getShop throws this when set.
+let shopReadError: Error | null = null;
+let log: { status: string; updatedAt?: Date } | null = null;
 let rows: Row[] = [];
 let pages: Product[][] = [];
 let pageError: Error | null = null;
@@ -87,6 +102,11 @@ const getVariantIdsByShop = mock.fn(async (_shopId: number, createdBefore?: Date
   ),
 );
 let acceptedDeleteIds: string[] = [];
+// Shopify's answer to the retry's orphan check: by default every candidate is
+// gone, as productSyncHandler assumes.
+const getMissingVariantIds = mock.fn(
+  async (args: { client: unknown; variantIds: string[] }) => args.variantIds,
+);
 let updateResponse: () => Promise<unknown> = async () => ({});
 let variantsCount: () => Promise<number> = async () => 2;
 let accessToken: string | null = "token";
@@ -139,13 +159,30 @@ const enqueueMarketSyncTaskForShopUrl = mock.fn(async () => 0);
 mock.module("../../../../app/repositories/repositories.server", {
   namedExports: {
     shopRepository: {
-      getShop: async () => (shopReads.length ? shopReads.shift()! : shop),
+      getShop: async () => {
+        if (shopReadError) throw shopReadError;
+        return shopReads.length ? shopReads.shift()! : shop;
+      },
       updateShop: record("updateShop"),
     },
     marketSyncRepository: { deleteByVariantIds: record("deleteMarketSyncs") },
     productVariantSyncRepository: {
       getProductVariantSyncByVariantIds: getRows,
-      createOrUpdateProductVariantSync: record("createOrUpdateProductVariantSync"),
+      // Also stored, so the retry's read before the send sees its own rows.
+      createOrUpdateProductVariantSync: async (data: Row & { productId: string }) => {
+        calls.push(["createOrUpdateProductVariantSync", [structuredClone(data)]]);
+        const current = rows.find((r) => r.variantId === data.variantId);
+        rows = [
+          ...rows.filter((r) => r !== current),
+          {
+            variantId: data.variantId,
+            syncFailed: data.syncFailed,
+            retriesCount: current?.retriesCount ?? 0,
+            syncedTagKeys: data.syncedTagKeys,
+            updatedAt: data.updatedAt,
+          },
+        ];
+      },
       getVariantIdsByShop,
       deleteByVariantIds: record("deleteVariantSyncs"),
     },
@@ -249,6 +286,9 @@ mock.module("../../../../app/worker/services/get-product-market-publication", {
 mock.module("../../../../app/worker/services/get-product-translations", {
   namedExports: { getProductTranslations },
 });
+mock.module("../../../../app/worker/services/get-missing-variant-ids", {
+  namedExports: { getMissingVariantIds },
+});
 
 mock.method(console, "log", () => {});
 mock.method(console, "error", () => {});
@@ -260,7 +300,12 @@ const { markProductRetryLogAsError, onProductRetryJobFailed, productRetryHandler
   await import("../../../../app/worker/handlers/product-retry-handler");
 
 const retry = (
-  options: { resumed?: boolean; includeSynced?: boolean; delayMs?: number } = {},
+  options: {
+    resumed?: boolean;
+    includeSynced?: boolean;
+    includeExhausted?: boolean;
+    delayMs?: number;
+  } = {},
 ) =>
   productRetryHandler(
     {
@@ -268,6 +313,7 @@ const retry = (
       shopId: 1,
       delayMs: options.delayMs ?? 0,
       includeSynced: options.includeSynced ?? false,
+      includeExhausted: options.includeExhausted ?? false,
     },
     { resumed: options.resumed ?? false },
   );
@@ -292,6 +338,7 @@ function resetState() {
   trackedCreatedAt = {};
   shop = okShop();
   shopReads = [];
+  shopReadError = null;
   log = null;
   rows = [];
   pages = [[product(10, [V1, V2])]];
@@ -317,6 +364,7 @@ beforeEach(() => {
     withRequestPacing,
     enqueueMarketSyncTaskForShopUrl,
     getVariantIdsByShop,
+    getMissingVariantIds,
   ]) {
     fn.mock.resetCalls();
   }
@@ -352,6 +400,28 @@ for (const [label, arrange, status] of earlyCases) {
     ]);
   });
 }
+
+const DAY = 24 * 60 * 60 * 1000;
+
+test("an IN_PROGRESS log written exactly 24 h ago is still another sync's: in_progress", async (t) => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  log = { status: "IN_PROGRESS", updatedAt: new Date(now - DAY) };
+
+  assert.deepEqual(await retry(), { status: "in_progress" });
+  assert.deepEqual(calls, []);
+});
+
+test("an IN_PROGRESS log older than 24 h is stale: the retry goes on", async (t) => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  log = { status: "IN_PROGRESS", updatedAt: new Date(now - DAY - 1) };
+
+  const result = await retry();
+
+  assert.equal(result.status, "complete");
+  assert.deepEqual(logStatuses(), ["IN_PROGRESS", "IN_PROGRESS", "COMPLETE"]);
+});
 
 test("another sync's IN_PROGRESS log: in_progress, nothing written", async () => {
   log = { status: "IN_PROGRESS" };
@@ -397,6 +467,7 @@ test("resets the log, then syncs with a paced client; no market sync, no flags, 
     syncedCount: 2,
     failedCount: 0,
     skippedCount: 0,
+    exhaustedCount: 0,
     deletedCount: 0,
   });
 
@@ -454,6 +525,10 @@ test("orphans: an unseen row created after the run started is kept, an old one i
 
   const createdBefore = getVariantIdsByShop.mock.calls[0].arguments[1]!;
   assert.ok(createdBefore.getTime() >= before && createdBefore.getTime() <= after);
+  // Only the old unseen row is checked in Shopify, with the paced client.
+  assert.deepEqual(getMissingVariantIds.mock.calls.map((call) => call.arguments), [
+    [{ client: PACED_CLIENT, variantIds: [V4] }],
+  ]);
   assert.deepEqual(
     calls
       .filter(([name]) => name === "deleteProductVariants")
@@ -465,6 +540,85 @@ test("orphans: an unseen row created after the run started is kept, an old one i
     [[1, [V4]]],
   );
   assert.equal(result.deletedCount, 1);
+});
+
+const deletes = () =>
+  calls.filter(([name]) =>
+    ["deleteProductVariants", "deleteVariantSyncs", "deleteMarketSyncs"].includes(name),
+  );
+
+test("orphans: only variants Shopify no longer has are deleted; a draft or unpublished one stays", async () => {
+  const V4 = "gid://shopify/ProductVariant/4";
+  trackedVariantIds = [V1, V2, V3, V4];
+  // V3: a draft or a product not in the Online Store, synced by a webhook.
+  getMissingVariantIds.mock.mockImplementationOnce(async () => [V4]);
+  acceptedDeleteIds = ["4"];
+
+  const result = await retry();
+
+  assert.deepEqual(getMissingVariantIds.mock.calls[0].arguments[0].variantIds, [V3, V4]);
+  assert.deepEqual(
+    calls
+      .filter(([name]) => name === "deleteProductVariants")
+      .map(([, args]) => (args as [{ externalVariantIds: string[] }])[0].externalVariantIds),
+    [["4"]],
+  );
+  assert.deepEqual(
+    calls.filter(([name]) => name === "deleteVariantSyncs").map(([, args]) => args),
+    [[1, [V4]]],
+  );
+  assert.deepEqual(
+    calls.filter(([name]) => name === "deleteMarketSyncs").map(([, args]) => args),
+    [[1, [V4]]],
+  );
+  assert.equal(result.deletedCount, 1);
+});
+
+test("orphans: no unseen row, no Shopify check", async () => {
+  trackedVariantIds = [V1, V2];
+
+  await retry();
+
+  assert.equal(getMissingVariantIds.mock.callCount(), 0);
+});
+
+test("orphans: the Shopify check fails, nothing is deleted, no event, the run completes", async () => {
+  trackedVariantIds = [V1, V2, V3];
+  acceptedDeleteIds = ["3"];
+  getMissingVariantIds.mock.mockImplementationOnce(async () => {
+    throw new Error("Shopify THROTTLED");
+  });
+
+  const result = await retry();
+
+  assert.equal(result.status, "complete");
+  assert.equal(result.deletedCount, 0);
+  assert.equal(result.syncedCount, 2);
+  assert.deepEqual(deletes(), []);
+  assert.equal(calls.some(([name]) => name === "sendLogEvent"), false);
+  assert.deepEqual(logStatuses(), ["IN_PROGRESS", "IN_PROGRESS", "COMPLETE"]);
+});
+
+test("orphans: the check fails after an uninstall: nothing deleted, cancelled, the deleted log is not created again", async () => {
+  trackedVariantIds = [V1, V2, V3];
+  acceptedDeleteIds = ["3"];
+  // Reads: the handler's checks, the sync's start, page 1 (start, before and
+  // after its send); then the check's catch.
+  shopReads = [okShop(), okShop(), okShop(), okShop(), okShop()];
+  shop = { ...okShop(), apiKey: null, active: false };
+  getMissingVariantIds.mock.mockImplementationOnce(async () => {
+    // Uninstall deletes the log; the stopped token fails the check.
+    log = null;
+    throw new Error("Offline token stopped");
+  });
+
+  const result = await retry();
+
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(deletes(), []);
+  assert.deepEqual(logStatuses(), ["IN_PROGRESS", "IN_PROGRESS"]);
+  assert.equal(log, null);
+  assert.equal(calls.some(([name]) => name === "sendLogEvent"), false);
 });
 
 test("an error before the job's own IN_PROGRESS leaves another sync's IN_PROGRESS log alone", async (t) => {
@@ -567,21 +721,385 @@ test("includeSynced: every variant is sent, accepted rows as update", async () =
   assert.equal(result.skippedCount, 0);
 });
 
-test("ProductVariantSync rows are read once per product", async () => {
-  pages = [[product(10, [V1]), product(11, [V2, V3])]];
+test("ProductVariantSync rows are read once per product, then once per page for the variants to send", async () => {
+  pages = [[product(10, [V1]), product(11, [V2, V3])], [product(12, [V1])]];
   rows = [row(V1, false)];
 
   await retry();
 
   assert.deepEqual(
     getRows.mock.calls.map((call) => call.arguments[1]),
-    [[V1], [V2, V3]],
+    // Page 2 has nothing to send: no read before the send.
+    [[V1], [V2, V3], [V2, V3], [V1]],
   );
+});
+
+// --- Retry limit (retriesCount) ---------------------------------------------
+
+const marks = () =>
+  calls.filter(([name]) => name === "markProductVariantSyncResults").map(([, args]) => args);
+const lastLog = () =>
+  calls.filter(([name]) => name === "writeSyncLog").at(-1)![1] as [Record<string, unknown>];
+
+test("a failed row is sent below 3 failed attempts; at 3 it is not sent and counts as failed", async () => {
+  rows = [row(V1, true, OLDER, 2), row(V2, true, OLDER, 3)];
+
+  const result = await retry();
+
+  assert.deepEqual(sent().map((item) => item.productId), ["1"]);
+  assert.equal(result.failedCount, 1);
+  assert.equal(result.exhaustedCount, 1);
+  assert.equal(result.skippedCount, 0);
+});
+
+test("a product whose variants are all accepted or exhausted: no translations, not orphans, exact counters", async () => {
+  translatedShop();
+  pages = [[product(10, [V1, V2]), product(11, [V3])]];
+  rows = [row(V1, false), row(V2, true, OLDER, 3), row(V3, true)];
+  trackedVariantIds = [V1, V2, V3];
+  variantsCount = async () => 3;
+  updateResponse = async () => ({ failedVariants: [{ id: "3" }] });
+
+  const result = await retry();
+
+  assert.deepEqual(
+    getProductTranslations.mock.calls.map((call) => call.arguments[0].variantGids),
+    [[V3]],
+  );
+  assert.deepEqual(sent().map((item) => item.productId), ["3"]);
+  assert.equal(calls.some(([name]) => name === "deleteProductVariants"), false);
+  assert.deepEqual(lastLog(), [
+    {
+      status: "COMPLETE",
+      skippedCount: 1,
+      failedCount: 2,
+      syncedCount: 0,
+      totalCount: 3,
+      shop: { connect: { id: 1 } },
+    },
+  ]);
+  assert.deepEqual(result, {
+    status: "complete",
+    totalCount: 3,
+    syncedCount: 0,
+    failedCount: 2,
+    skippedCount: 1,
+    exhaustedCount: 1,
+    deletedCount: 0,
+  });
+});
+
+test("mixed product: one exhausted and one failed below the limit, translations requested, only the second sent", async () => {
+  translatedShop();
+  rows = [row(V1, true, OLDER, 3), row(V2, true)];
+
+  await retry();
+
+  assert.deepEqual(getProductTranslations.mock.calls[0].arguments[0].variantGids, [V1, V2]);
+  assert.deepEqual(sent().map((item) => item.productId), ["2"]);
+});
+
+test("includeSynced also sends an exhausted row", async () => {
+  rows = [row(V1, true, OLDER, 3), row(V2, false)];
+
+  const result = await retry({ includeSynced: true });
+
+  assert.deepEqual(sent().map((item) => item.productId), ["1", "2"]);
+  assert.equal(result.exhaustedCount, 0);
+});
+
+test("includeExhausted sends an exhausted row but not an accepted one; the product is not skipped", async () => {
+  translatedShop();
+  rows = [row(V1, true, OLDER, 5), row(V2, false)];
+
+  const result = await retry({ includeExhausted: true });
+
+  assert.equal(getProductTranslations.mock.callCount(), 1);
+  assert.deepEqual(sent().map((item) => item.productId), ["1"]);
+  assert.equal(result.skippedCount, 1);
+  assert.equal(result.exhaustedCount, 0);
+  assert.equal(result.syncedCount, 1);
+});
+
+test("job data without includeExhausted (queued before it existed) leaves exhausted rows out", async () => {
+  rows = [row(V1, true, OLDER, 3), row(V2, true)];
+
+  await productRetryHandler(
+    { shop: SHOP_URL, shopId: 1, delayMs: 0, includeSynced: false },
+    { resumed: false },
+  );
+
+  assert.deepEqual(sent().map((item) => item.productId), ["2"]);
+});
+
+test("results are marked with countRetries; productSyncHandler marks without options", async () => {
+  rows = [row(V1, true), row(V2, true)];
+
+  await retry();
+  assert.deepEqual(marks(), [[1, ["1", "2"], {}, { countRetries: true }]]);
+
+  resetState();
+  rows = [row(V1, true), row(V2, true)];
+  await runHandler();
+  assert.deepEqual(marks(), [[1, ["1", "2"], {}]]);
+});
+
+test("a run restarted after a stall marks without counting retries; acceptances still reset", async () => {
+  log = { status: "IN_PROGRESS" };
+  rows = [row(V1, true, OLDER, 1), row(V2, true)];
+
+  await retry({ resumed: true });
+
+  assert.deepEqual(marks(), [[1, ["1", "2"], {}, { countRetries: false }]]);
+});
+
+test("a thrown Yespo request marks nothing, so no attempt is counted", async () => {
+  updateResponse = async () => {
+    throw new Error("Yespo 503");
+  };
+
+  const result = await retry();
+
+  assert.equal(result.status, "error");
+  assert.deepEqual(marks(), []);
+});
+
+// --- Stop when the shop changes during the run --------------------------------
+
+const stopCases: [string, (s: Shop) => Shop | null][] = [
+  ["sync disabled", (s) => ({ ...s, isProductVariantSyncEnabled: false })],
+  ["shop inactive", (s) => ({ ...s, active: false })],
+  ["API key removed", (s) => ({ ...s, apiKey: null })],
+  ["API key changed", (s) => ({ ...s, apiKey: "other-key" })],
+  ["shop row gone", () => null],
+];
+
+for (const [label, change] of stopCases) {
+  test(`${label} between pages: stops, COMPLETE with the counts so far, no orphans deleted, cancelled`, async () => {
+    pages = [[product(10, [V1])], [product(11, [V2])]];
+    trackedVariantIds = [V1, V2, V3];
+    acceptedDeleteIds = ["3"];
+    // Reads: the handler's checks, the sync's start, page 1 (start, before
+    // and after its send); then page 2.
+    shopReads = [okShop(), okShop(), okShop(), okShop(), okShop()];
+    shop = change(okShop());
+
+    const result = await retry();
+
+    assert.equal(result.status, "cancelled");
+    assert.deepEqual(sent().map((item) => item.productId), ["1"]);
+    assert.equal(getProducts.mock.callCount(), 1);
+    assert.deepEqual(logStatuses(), ["IN_PROGRESS", "IN_PROGRESS", "COMPLETE"]);
+    assert.equal(lastLog()[0].syncedCount, 1);
+    assert.equal(calls.some(([name]) => name === "deleteProductVariants"), false);
+    assert.equal(calls.some(([name]) => name === "sendLogEvent"), false);
+  });
+}
+
+for (const [label, change, logDeleted] of [
+  ["account disconnected, log deleted", (s: Shop) => ({ ...s, apiKey: "", isProductVariantSyncEnabled: false }), true],
+  ["app uninstalled, log deleted", (s: Shop) => ({ ...s, apiKey: null, active: false }), true],
+  ["API key changed, log kept", (s: Shop) => ({ ...s, apiKey: "other-key" }), false],
+] as [string, (s: Shop) => Shop, boolean][]) {
+  test(`${label} while the page is read: nothing sent or deleted, cancelled, a deleted log is not created again`, async () => {
+    trackedVariantIds = [V1, V2, V3];
+    acceptedDeleteIds = ["3"];
+    // Reads: the handler's checks, the sync's start, page 1; then its send.
+    shopReads = [okShop(), okShop(), okShop()];
+    shop = change(okShop());
+    // Disconnect and uninstall delete the rows and the log mid-page.
+    getRows.mock.mockImplementationOnce(async () => {
+      if (logDeleted) log = null;
+      return [];
+    });
+
+    const result = await retry();
+
+    assert.equal(result.status, "cancelled");
+    assert.deepEqual(sent(), []);
+    assert.equal(calls.some(([name]) => name === "deleteProductVariants"), false);
+    assert.equal(calls.some(([name]) => name === "sendLogEvent"), false);
+    assert.deepEqual(logStatuses(), logDeleted ? ["IN_PROGRESS"] : ["IN_PROGRESS", "COMPLETE"]);
+    if (logDeleted) assert.equal(log, null);
+  });
+}
+
+test("account disconnected while the page is sent: the deleted log is not created again, cancelled", async () => {
+  trackedVariantIds = [V1, V2, V3];
+  acceptedDeleteIds = ["3"];
+  // Reads: the handler's checks, the sync's start, page 1 and before its send;
+  // then after the send.
+  shopReads = [okShop(), okShop(), okShop(), okShop()];
+  shop = { ...okShop(), apiKey: "", isProductVariantSyncEnabled: false };
+  // Disconnect deletes the rows and the log while Yespo answers.
+  updateResponse = async () => {
+    log = null;
+    return {};
+  };
+
+  const result = await retry();
+
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(sent().map((item) => item.productId), ["1", "2"]);
+  assert.deepEqual(logStatuses(), ["IN_PROGRESS"]);
+  assert.equal(log, null);
+  assert.equal(calls.some(([name]) => name === "deleteProductVariants"), false);
+  assert.equal(calls.some(([name]) => name === "sendLogEvent"), false);
+});
+
+test("app uninstalled while the page is read, then Shopify fails: no Yespo event, no ERROR log, cancelled", async () => {
+  // Reads: the handler's checks, the sync's start, page 1; then the chunk error.
+  shopReads = [okShop(), okShop(), okShop()];
+  shop = { ...okShop(), apiKey: null, active: false };
+  fetchAllProductVariants.mock.mockImplementationOnce(async () => {
+    // Uninstall deletes the log; the revoked token fails the next request.
+    log = null;
+    throw new Error("No valid offline session");
+  });
+
+  const result = await retry();
+
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(sent(), []);
+  assert.deepEqual(logStatuses(), ["IN_PROGRESS"]);
+  assert.equal(log, null);
+  assert.equal(calls.some(([name]) => name === "sendLogEvent"), false);
+});
+
+test("a chunk error while the shop is still connected: the Yespo event and the ERROR log as before", async () => {
+  fetchAllProductVariants.mock.mockImplementationOnce(async () => {
+    throw new Error("Shopify failed");
+  });
+
+  const result = await retry();
+
+  assert.equal(result.status, "error");
+  assert.deepEqual(logStatuses(), ["IN_PROGRESS", "ERROR"]);
+  assert.equal(calls.filter(([name]) => name === "sendLogEvent").length, 1);
+});
+
+test("a chunk error and the shop read in its catch fails too: the usual Yespo event and ERROR log", async () => {
+  // Reads: the handler's checks, the sync's start, page 1; then the catch.
+  shopReads = [okShop(), okShop(), okShop()];
+  fetchAllProductVariants.mock.mockImplementationOnce(async () => {
+    // The next shop read (in the chunk catch) fails.
+    shopReadError = new Error("DB down");
+    throw new Error("Shopify failed");
+  });
+
+  const result = await retry();
+
+  assert.equal(result.status, "error");
+  assert.deepEqual(logStatuses(), ["IN_PROGRESS", "ERROR"]);
+  assert.equal(calls.filter(([name]) => name === "sendLogEvent").length, 1);
+});
+
+// --- Rows read again before the send -----------------------------------------
+
+/** Changes the rows right before the retry reads them again (the 2nd read of a one-product page). */
+const beforeSendRead = (change: () => void) =>
+  getRows.mock.mockImplementationOnce(async (_shopId, ids) => {
+    change();
+    return rows.filter((r) => ids.includes(r.variantId));
+  }, 1);
+
+test("before the send: a variant a webhook got accepted meanwhile is skipped, the others are sent", async () => {
+  rows = [row(V1, true), row(V2, true)];
+  // A product webhook sent V1's fresher data and Yespo accepted it.
+  beforeSendRead(() => {
+    rows = rows.map((r) => (r.variantId === V1 ? { ...r, syncFailed: false } : r));
+  });
+
+  const result = await retry();
+
+  assert.deepEqual(getRows.mock.calls[1].arguments, [1, [V1, V2]]);
+  assert.deepEqual(sent().map((item) => item.productId), ["2"]);
+  assert.deepEqual(marks(), [[1, ["2"], {}, { countRetries: true }]]);
+  assert.equal(result.syncedCount, 1);
+  assert.equal(result.skippedCount, 1);
+  assert.equal(result.failedCount, 0);
+});
+
+test("before the send: a product deleted meanwhile (rows gone) is not sent, so not created again", async () => {
+  pages = [[product(10, [V1, V2]), product(11, [V3])]];
+  variantsCount = async () => 3;
+  // products/delete of product 10 removed its rows.
+  getRows.mock.mockImplementationOnce(async (_shopId, ids) => {
+    rows = rows.filter((r) => r.variantId === V3);
+    return rows.filter((r) => ids.includes(r.variantId));
+  }, 2);
+
+  const result = await retry();
+
+  assert.deepEqual(getRows.mock.calls[2].arguments, [1, [V1, V2, V3]]);
+  assert.deepEqual(sent().map((item) => [item.productId, item.action]), [["3", "create"]]);
+  assert.deepEqual(lastLog(), [
+    {
+      status: "COMPLETE",
+      skippedCount: 2,
+      failedCount: 0,
+      syncedCount: 1,
+      totalCount: 3,
+      shop: { connect: { id: 1 } },
+    },
+  ]);
+  assert.equal(result.skippedCount, 2);
+});
+
+test("before the send: nothing left to send, no Yespo request or event, the page's log as usual", async () => {
+  beforeSendRead(() => {
+    rows = [];
+  });
+
+  const result = await retry();
+
+  assert.deepEqual(sent(), []);
+  assert.deepEqual(marks(), []);
+  assert.equal(calls.some(([name]) => name === "sendLogEvent"), false);
+  assert.deepEqual(logStatuses(), ["IN_PROGRESS", "IN_PROGRESS", "COMPLETE"]);
+  assert.deepEqual(result, {
+    status: "complete",
+    totalCount: 2,
+    syncedCount: 0,
+    failedCount: 0,
+    skippedCount: 2,
+    exhaustedCount: 0,
+    deletedCount: 0,
+  });
+});
+
+test("before the send: rows still failed are sent as usual, with the usual counts", async () => {
+  rows = [row(V1, true, OLDER, 1)];
+  updateResponse = async () => ({ failedVariants: [{ id: "2" }] });
+
+  const result = await retry();
+
+  assert.deepEqual(sent().map((item) => item.productId), ["1", "2"]);
+  assert.equal(result.syncedCount, 1);
+  assert.equal(result.failedCount, 1);
+  assert.equal(result.skippedCount, 0);
+});
+
+test("before the send: the shop is checked first; after a stop the rows are not read again", async () => {
+  // Reads: the handler's checks, the sync's start, page 1; then before its send.
+  shopReads = [okShop(), okShop(), okShop()];
+  shop = { ...okShop(), isProductVariantSyncEnabled: false };
+
+  const result = await retry();
+
+  assert.equal(result.status, "cancelled");
+  assert.equal(getRows.mock.callCount(), 1);
+  assert.deepEqual(sent(), []);
 });
 
 // --- Parity with productSyncHandler -----------------------------------------
 
-/** Runs both with the same mocks; returns their calls, without the retry's reset write. */
+/**
+ * Runs both with the same mocks; returns their calls, without the retry's reset
+ * write and without the retry's `{ countRetries: true }` (checked on its own).
+ * The retry's extra getShop reads, its read of the rows before a send and its
+ * orphan check in Shopify (getMissingVariantIds) are not recorded.
+ */
 async function bothCalls(arrange: () => void) {
   arrange();
   await runHandler();
@@ -593,7 +1111,13 @@ async function bothCalls(arrange: () => void) {
   await retry();
   return {
     handlerCalls,
-    retryCalls: calls.slice(1),
+    retryCalls: calls
+      .slice(1)
+      .map(([name, args]): [string, unknown] =>
+        name === "markProductVariantSyncResults"
+          ? [name, (args as unknown[]).slice(0, 3)]
+          : [name, args],
+      ),
     handlerShopifyCalls,
     retryShopifyCalls: shopifyCalls,
   };
@@ -655,6 +1179,28 @@ for (const [label, arrange] of parityCases) {
     assert.deepEqual(retryShopifyCalls, handlerShopifyCalls);
   });
 }
+
+test("parity with productSyncHandler: both pace the created client once and sync with the paced one", async () => {
+  await runHandler();
+  const handlerPacing = withRequestPacing.mock.calls.map((call) => call.arguments);
+  const handlerClients = getProducts.mock.calls.map((call) => call.arguments[0].client);
+
+  resetState();
+  withRequestPacing.mock.resetCalls();
+  getProducts.mock.resetCalls();
+  await retry({ delayMs: 750 });
+
+  assert.deepEqual(handlerPacing, [
+    [BASE_CLIENT, { minIntervalMs: SYNC_MIN_REQUEST_INTERVAL_MS }],
+  ]);
+  assert.deepEqual(
+    withRequestPacing.mock.calls.map((call) => call.arguments),
+    [[BASE_CLIENT, { minIntervalMs: 750 }]],
+  );
+  assert.ok(handlerClients.length > 0);
+  assert.ok(handlerClients.every((client) => client === PACED_CLIENT));
+  assert.ok(getProducts.mock.calls.every((call) => call.arguments[0].client === PACED_CLIENT));
+});
 
 test("parity with productSyncHandler: sync disabled when the sync starts", async () => {
   shop!.isProductVariantSyncEnabled = false;

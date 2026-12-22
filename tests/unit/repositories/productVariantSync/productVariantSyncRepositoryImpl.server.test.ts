@@ -9,6 +9,7 @@ const createRepository = () => {
     findFirst: mock.fn(async () => null),
     findMany: mock.fn(async () => []),
     upsert: mock.fn(async () => ({})),
+    updateMany: mock.fn(async () => ({ count: 0 })),
   };
   const repository = new ProductVariantSyncRepositoryImpl({
     productVariantSync,
@@ -82,4 +83,48 @@ test("variant ids of a shop: all rows, or only rows created before a time", asyn
       ],
     ],
   );
+});
+
+test("setSyncFailed: false also resets retriesCount, true leaves it", async () => {
+  const { repository, productVariantSync } = createRepository();
+
+  await repository.setSyncFailed(7, ["a"], false);
+  await repository.setSyncFailed(7, ["b"], true);
+
+  assert.deepEqual(
+    productVariantSync.updateMany.mock.calls.map((call) => call.arguments),
+    [
+      [{ where: { shopId: 7, variantId: { in: ["a"] } }, data: { syncFailed: false, retriesCount: 0 } }],
+      [{ where: { shopId: 7, variantId: { in: ["b"] } }, data: { syncFailed: true } }],
+    ],
+  );
+});
+
+test("markRetryFailed: marks failed and adds 1 to retriesCount; an empty list writes nothing", async () => {
+  const { repository, productVariantSync } = createRepository();
+
+  await repository.markRetryFailed(7, []);
+  await repository.markRetryFailed(7, ["a", "b"]);
+
+  assert.deepEqual(
+    productVariantSync.updateMany.mock.calls.map((call) => call.arguments),
+    [
+      [
+        {
+          where: { shopId: 7, variantId: { in: ["a", "b"] } },
+          data: { syncFailed: true, retriesCount: { increment: 1 } },
+        },
+      ],
+    ],
+  );
+});
+
+test("markProductSyncFailed: marks the product's rows of one shop failed, retriesCount untouched", async () => {
+  const { repository, productVariantSync } = createRepository();
+
+  await repository.markProductSyncFailed(7, "gid://shopify/Product/10");
+
+  assert.deepEqual(productVariantSync.updateMany.mock.calls[0].arguments, [
+    { where: { shopId: 7, productId: "gid://shopify/Product/10" }, data: { syncFailed: true } },
+  ]);
 });

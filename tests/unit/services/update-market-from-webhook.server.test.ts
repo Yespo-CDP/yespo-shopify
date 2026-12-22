@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
+import type { OfflineTokenManager } from "../../../app/worker/services/offline-token-manager";
 
 type Row = {
   productId: string;
@@ -70,8 +71,9 @@ mock.module("../../../app/repositories/repositories.server", {
 mock.module("../../../app/api/update-market-products", {
   namedExports: { updateMarketProducts },
 });
+const createClient = mock.fn<(params: unknown) => unknown>(() => ({}));
 mock.module("../../../app/worker/services/create-client", {
-  namedExports: { createClient: () => ({}) },
+  namedExports: { createClient },
 });
 mock.module("../../../app/worker/services/fetch-shop-markets-config", {
   namedExports: {
@@ -134,9 +136,37 @@ beforeEach(() => {
   state.published = { US: true };
   state.variants = ["1"];
   state.failedItems = [];
-  for (const fn of [getByKeys, createOrUpdate, deleteManyByKeys, updateMarketProducts]) {
+  for (const fn of [
+    getByKeys,
+    createOrUpdate,
+    deleteManyByKeys,
+    updateMarketProducts,
+    createClient,
+  ]) {
     fn.mock.resetCalls();
   }
+});
+
+test("creates the Shopify client with the job's token manager", async () => {
+  const tokenManager = {} as OfflineTokenManager;
+
+  await updateMarketFromWebhook({
+    shopId: 1,
+    shopifyDomain: "demo.myshopify.com",
+    accessToken: "token",
+    productGid: PRODUCT_GID,
+    isMarketSyncEnabled: true,
+    apiKey: "key",
+    siteId: "site",
+    domain: "demo.com",
+    tokenManager,
+  });
+
+  assert.deepEqual(createClient.mock.calls[0].arguments[0], {
+    shop: "demo.myshopify.com",
+    accessToken: "token",
+    tokenManager,
+  });
 });
 
 test("does not store the hash of a variant Yespo rejected", async () => {

@@ -6,6 +6,8 @@ import {
   MARKET_SYNC_CRON_PATTERN,
   MARKET_SYNC_MIN_INTERVAL_MS,
   MARKET_SYNC_STALE_AFTER_MS,
+  PRODUCT_RETRY_CRON_PATTERN,
+  PRODUCT_RETRY_DEFAULT_DELAY_MS,
   PRODUCT_WEBHOOK_DEBOUNCE_MS,
   PRODUCT_WEBHOOK_JOB_ATTEMPTS,
 } from "~/config/constants";
@@ -58,7 +60,10 @@ export const PRODUCT_RETRY_JOB_NAME = "product-retry";
 
 export const ProductRetryQueue = createQueue(PRODUCT_RETRY_QUEUE_NAME);
 
-/** A full product sync of one shop, queued by `resync:failed-products --mode=retry`. */
+/**
+ * A full product sync of one shop, queued by `resync:failed-products
+ * --mode=retry` or by the daily product retry cron.
+ */
 export interface ProductRetryJobData {
   /** shopUrl (xxx.myshopify.com). */
   shop: string;
@@ -67,6 +72,11 @@ export interface ProductRetryJobData {
   delayMs: number;
   /** Resend variants Yespo already accepted too. */
   includeSynced: boolean;
+  /**
+   * Resend variants that used up PRODUCT_SYNC_MAX_RETRIES too (script only).
+   * Missing in jobs queued before the field existed.
+   */
+  includeExhausted?: boolean;
 }
 
 export function productRetryJobId(shopId: number): string {
@@ -82,12 +92,50 @@ export function productRetryJobId(shopId: number): string {
 export async function enqueueProductRetryJob(
   data: ProductRetryJobData,
 ): Promise<void> {
-  await ProductRetryQueue.add(PRODUCT_RETRY_JOB_NAME, data, {
-    jobId: productRetryJobId(data.shopId),
+  await ProductRetryQueue.add(
+    PRODUCT_RETRY_JOB_NAME,
+    data,
+    productRetryJobOpts(data.shopId),
+  );
+}
+
+function productRetryJobOpts(shopId: number) {
+  return {
+    jobId: productRetryJobId(shopId),
     attempts: 1,
     removeOnComplete: true,
     removeOnFail: true,
-  });
+  };
+}
+
+/**
+ * Daily cron entrypoint: queues the product retry of every active shop with
+ * product sync enabled and an API key, in one Redis request. A shop whose job
+ * is still pending or running keeps it (same job id). A shop whose log is
+ * IN_PROGRESS is left to the handler, which returns `in_progress`.
+ *
+ * @returns The number of shops, queued or kept.
+ */
+export async function enqueueProductRetryTasks(): Promise<number> {
+  const shops = await shopRepository.getShopsForProductRetry();
+
+  if (shops.length) {
+    await ProductRetryQueue.addBulk(
+      shops.map((shop) => ({
+        name: PRODUCT_RETRY_JOB_NAME,
+        data: {
+          shop: shop.shopUrl,
+          shopId: shop.id,
+          delayMs: PRODUCT_RETRY_DEFAULT_DELAY_MS,
+          includeSynced: false,
+          includeExhausted: false,
+        } satisfies ProductRetryJobData,
+        opts: productRetryJobOpts(shop.id),
+      })),
+    );
+  }
+
+  return shops.length;
 }
 
 export const WEBHOOK_EVENT_QUEUE_NAME = "webhook-events";
@@ -131,6 +179,7 @@ export async function enqueueWebhookEvent(
 
 export const MARKET_SYNC_CRON_JOB_NAME = "market-sync-tick";
 export const DB_CLEANER_CRON_JOB_NAME = "db-cleaner-tick";
+export const PRODUCT_RETRY_CRON_JOB_NAME = "product-retry-tick";
 export const TOKEN_MIGRATION_JOB_NAME = "migrate-token";
 export const SHOP_PUBLIC_KEY_JOB_NAME = "create-public-key";
 
@@ -223,6 +272,25 @@ export async function registerDbCleanerCron(): Promise<void> {
     { pattern: DB_CLEANER_CRON_PATTERN },
     {
       name: DB_CLEANER_CRON_JOB_NAME,
+      data: {},
+      opts: {
+        removeOnComplete: 100,
+        removeOnFail: 500,
+      },
+    },
+  );
+}
+
+/**
+ * Registers the daily (01:00 UTC) product retry scheduler in Redis. Safe to
+ * call on every worker startup — BullMQ upserts the scheduler by id.
+ */
+export async function registerProductRetryCron(): Promise<void> {
+  await CronQueue.upsertJobScheduler(
+    PRODUCT_RETRY_CRON_JOB_NAME,
+    { pattern: PRODUCT_RETRY_CRON_PATTERN },
+    {
+      name: PRODUCT_RETRY_CRON_JOB_NAME,
       data: {},
       opts: {
         removeOnComplete: 100,

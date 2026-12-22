@@ -6,13 +6,14 @@ import {
 } from "~/repositories/repositories.server";
 import { updateContacts } from "~/api/update-contacts";
 import { createClient } from "../services/create-client";
+import { withRequestPacing } from "../services/shopify-request-pacing";
 import type { OfflineTokenManager } from "../services/offline-token-manager";
 import { getCustomers } from "../services/get-customers";
 import { getCustomersCount } from "../services/get-customers-count";
 import { createContactPayload } from "../services/create-contact-payload";
 import { fetchContactMarketContext } from "~/services/fetch-contact-market-context.server";
 import {sendLogEvent} from "~/api/send-log-event";
-import {EVENT_MESSAGES} from "~/config/constants";
+import {EVENT_MESSAGES, SYNC_MIN_REQUEST_INTERVAL_MS} from "~/config/constants";
 import { normalizeYespoItems } from "~/utils/normalize-yespo-items";
 
 const CUSTOMERS_CHUNK_SIZE = 200; // Shopify max limit 250
@@ -120,7 +121,10 @@ export const customerSyncHandler = async (
   const logDomain = shopRecord?.domain || shop;
   const marketContext = await fetchContactMarketContext(shop);
 
-  const client = createClient({ shop, accessToken, tokenManager });
+  const client = withRequestPacing(
+    createClient({ shop, accessToken, tokenManager }),
+    { minIntervalMs: SYNC_MIN_REQUEST_INTERVAL_MS },
+  );
   const customersCount = await getCustomersCount({ client });
 
   let cursor: string | null | undefined = null;

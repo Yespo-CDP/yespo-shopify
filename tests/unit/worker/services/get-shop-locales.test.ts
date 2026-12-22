@@ -5,6 +5,12 @@ import type { GraphQLClient } from "@shopify/graphql-client";
 const { getShopLanguages } = await import(
   "../../../../app/worker/services/get-shop-locales"
 );
+const { ShopifyThrottledError } = await import(
+  "../../../../app/worker/services/shopify-throttled-error"
+);
+const { OfflineTokenStoppedError } = await import(
+  "../../../../app/worker/services/offline-token-stopped-error"
+);
 
 const locale = (code: string, primary = false, published = true) => ({
   locale: code,
@@ -86,4 +92,14 @@ for (const { name, response } of failures) {
       assert.equal(logError.mock.callCount(), 1);
     });
   }
+}
+
+for (const error of [
+  new ShopifyThrottledError("demo.myshopify.com", 3),
+  new OfflineTokenStoppedError("demo.myshopify.com", 10),
+]) {
+  test(`${error.name} is thrown instead of the fallback`, async () => {
+    await assert.rejects(run(error, "uk"), (thrown) => thrown === error);
+    assert.equal(logError.mock.callCount(), 0);
+  });
 }

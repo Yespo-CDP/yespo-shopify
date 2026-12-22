@@ -2,6 +2,7 @@ import { marketSyncRepository, shopMarketRepository } from "~/repositories/repos
 import type { MarketProductItem } from "~/api/update-market-products";
 import { updateMarketProducts } from "~/api/update-market-products";
 import { createClient } from "~/worker/services/create-client";
+import type { OfflineTokenManager } from "~/worker/services/offline-token-manager";
 import { fetchShopMarketsConfig } from "~/worker/services/fetch-shop-markets-config";
 import { getProductContextualPricing } from "~/worker/services/get-product-contextual-pricing";
 import { computeContentHash } from "~/worker/services/compute-content-hash";
@@ -46,6 +47,7 @@ export async function updateMarketFromWebhook({
   siteId,
   domain,
   orgId,
+  tokenManager,
 }: {
   shopId: number;
   shopifyDomain: string;
@@ -56,10 +58,15 @@ export async function updateMarketFromWebhook({
   siteId: string;
   domain: string;
   orgId?: number | null;
+  tokenManager?: OfflineTokenManager;
 }): Promise<void> {
   if (!isMarketSyncEnabled) return;
 
-  const client = createClient({ shop: shopifyDomain, accessToken });
+  const client = createClient({
+    shop: shopifyDomain,
+    accessToken,
+    tokenManager,
+  });
 
   const marketsConfig = await fetchShopMarketsConfig({ client });
   if (!marketsConfig.countries.length) return;
