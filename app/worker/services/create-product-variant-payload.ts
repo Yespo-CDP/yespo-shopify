@@ -12,21 +12,34 @@ import { buildYespoVariantTranslations } from "~/worker/services/build-yespo-var
 import { toRfc3339Utc } from "~/utils/convert-date-to-utc";
 import { resolveVariantIsInStock } from "~/worker/services/resolve-variant-is-in-stock";
 
+/** Title/option value Shopify gives the only variant of a product without options. */
+const SHOPIFY_DEFAULT_VARIANT_TITLE = "Default Title";
+
+/** Option names (trimmed, lowercased) sent to Yespo as tags; everything else is ignored. */
+const SYNCED_OPTION_TAG_KEYS = new Set(["color", "size"]);
+
 /**
  * Builds Yespo tags from variant selectedOptions.
  *
- * Each option becomes a key with the variant's specific value as a single-element array.
+ * Only options whose name (trimmed, lowercased) is "color" or "size" are kept; the key is
+ * the normalized name, the value is the variant's value as a single-element array.
  *
- * Example: selectedOptions = [{ name: "Color", value: "Black" }, { name: "Size", value: "M" }]
- *   → { "Color": ["Black"], "Size": ["M"] }
+ * Example: selectedOptions = [{ name: "Color", value: "Black" }, { name: "Size", value: "M" },
+ *   { name: "Material", value: "Cotton" }] → { color: ["Black"], size: ["M"] }
  */
 function mapSelectedOptions(
   selectedOptions: Array<{ name: string; value: string }>,
 ): Record<string, string[]> {
   const result: Record<string, string[]> = {};
   for (const { name, value } of selectedOptions) {
-    if (name && value && value !== "Default Title") {
-      result[name] = [value];
+    const key = name?.trim().toLowerCase();
+    if (
+      key &&
+      SYNCED_OPTION_TAG_KEYS.has(key) &&
+      value &&
+      value !== SHOPIFY_DEFAULT_VARIANT_TITLE
+    ) {
+      result[key] = [value];
     }
   }
   return result;
@@ -53,7 +66,7 @@ export const createProductVariantPayload = (
   publishedInAnyMarket = false,
 ): ProductVariant => {
   const variantTitle =
-    variant.title === "Default Title" ? "" : variant.title.trim();
+    variant.title === SHOPIFY_DEFAULT_VARIANT_TITLE ? "" : variant.title.trim();
   const name = variantTitle
     ? `${product.title} - ${variantTitle}`
     : product.title;
@@ -147,7 +160,7 @@ export const createProductVariantPayload = (
     if (!payload.brand) removeFields.push("brand");
     if (removeFields.length > 0) remove.fields = removeFields;
 
-    // Tags: keys present in previous sync but absent in current selectedOptions.
+    // Tags: keys present in previous sync but absent in current tags.
     const currentTagKeys = Object.keys(payload.tags ?? {});
     const removedTagKeys = previousTagKeys.filter(
       (k) => !currentTagKeys.includes(k),

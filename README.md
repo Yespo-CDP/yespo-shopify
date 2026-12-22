@@ -474,7 +474,7 @@ A Shopify error on any page of products or variants (GraphQL `errors`, a partial
 - `variant.compareAtPrice` (only when `> price`) → `oldPrice`
 - `product.vendor` → `brand`
 - `product.description` (plain text, truncated to 10,000 chars) → `description`
-- `variant.selectedOptions` → `tags` (e.g. `{ "Color": ["Black"], "Size": ["M"] }`)
+- `variant.selectedOptions` (only options named `color`/`size`, trimmed + case-insensitive; others are ignored) → `tags` (e.g. `{ "color": ["Black"], "size": ["M"] }`)
 - collections + taxonomy category → `categories`
 - `product` / `variant` translations → `translations`
 
