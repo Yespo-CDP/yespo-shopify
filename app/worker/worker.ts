@@ -29,12 +29,14 @@ import {
   productRetryHandler,
 } from "./handlers/product-retry-handler";
 import { webhookEventHandler } from "./handlers/webhook-event-handler";
+import { yespoTokenHandler } from "./handlers/yespo-token-handler";
 import { createOfflineTokenManager } from "./services/offline-token-manager";
 import {
   DB_CLEANER_CRON_JOB_NAME,
   enqueueMarketSyncTaskForShopUrl,
   enqueueMarketSyncTasks,
   enqueueProductRetryTasks,
+  enqueueYespoTokenTasks,
   MARKET_SYNC_CRON_JOB_NAME,
   PRODUCT_RETRY_CRON_JOB_NAME,
   PRODUCT_RETRY_QUEUE_NAME,
@@ -44,10 +46,14 @@ import {
   registerDbCleanerCron,
   registerMarketSyncCron,
   registerProductRetryCron,
+  registerYespoTokenCron,
   SHOP_PUBLIC_KEY_QUEUE_NAME,
   takeMarketSyncScope,
   WEBHOOK_EVENT_QUEUE_NAME,
   type WebhookEventJobData,
+  YESPO_TOKEN_CRON_JOB_NAME,
+  YESPO_TOKEN_QUEUE_NAME,
+  type YespoTokenJobData,
 } from "~/services/queue";
 import { unauthenticated } from "~/shopify.server";
 
@@ -73,6 +79,7 @@ console.log("===RUN WORKER===");
 await registerMarketSyncCron();
 await registerDbCleanerCron();
 await registerProductRetryCron();
+await registerYespoTokenCron();
 
 const cronWorker = new Worker(
   "cron-jobs",
@@ -95,6 +102,22 @@ const cronWorker = new Worker(
     if (job.name === PRODUCT_RETRY_CRON_JOB_NAME) {
       const enqueued = await enqueueProductRetryTasks();
       console.log(`Product retry cron tick: enqueued ${enqueued} shop(s)`);
+    }
+
+    if (job.name === YESPO_TOKEN_CRON_JOB_NAME) {
+      try {
+        const enqueued = await enqueueYespoTokenTasks();
+        if (enqueued) {
+          console.log(`Yespo token cron tick: enqueued ${enqueued} shop(s)`);
+        }
+      } catch (error: unknown) {
+        // Logged here: this worker has no "failed" listener.
+        console.error(
+          "Yespo token cron tick failed:",
+          (error as Error)?.message,
+        );
+        throw error;
+      }
     }
   },
   {
@@ -401,6 +424,33 @@ const webhookEventWorker = new Worker<WebhookEventJobData>(
   },
 );
 
+// Shopify access tokens in Yespo. A failed job is not retried: the next cron tick
+// queues the shop again.
+const yespoTokenWorker = new Worker<YespoTokenJobData>(
+  YESPO_TOKEN_QUEUE_NAME,
+  async (job) => {
+    const { shop } = job.data;
+
+    try {
+      const result = await yespoTokenHandler(job.data);
+      // The handler has already warned about `same_token`.
+      if (!["up_to_date", "paused", "same_token"].includes(result)) {
+        console.log(`[yespo-token] ${shop}: ${result}`);
+      }
+    } catch (error: unknown) {
+      console.error(
+        `[yespo-token] ${shop} failed:`,
+        (error as Error)?.message,
+      );
+      throw error;
+    }
+  },
+  {
+    connection: bullmqConnection,
+    concurrency: 5,
+  },
+);
+
 const workers = [
   cronWorker,
   dataSyncWorker,
@@ -410,6 +460,7 @@ const workers = [
   shopPublicKeyWorker,
   tokenMigrationWorker,
   webhookEventWorker,
+  yespoTokenWorker,
 ];
 
 for (const worker of workers) {

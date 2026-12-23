@@ -64,6 +64,8 @@ mock.module("../../../app/config/redis", {
 });
 const enqueueProductRetryTasks = mock.fn(async () => 3);
 const registerProductRetryCron = mock.fn(async () => {});
+const enqueueYespoTokenTasks = mock.fn(async () => 0);
+const registerYespoTokenCron = mock.fn(async () => {});
 const takeMarketSyncScope = mock.fn<(shop: string) => Promise<string | null>>(
   async () => null,
 );
@@ -76,12 +78,16 @@ mock.module("../../../app/services/queue", {
     PRODUCT_WEBHOOK_QUEUE_NAME: "product-webhook",
     SHOP_PUBLIC_KEY_QUEUE_NAME: "shop-public-key",
     WEBHOOK_EVENT_QUEUE_NAME: "webhook-events",
+    YESPO_TOKEN_CRON_JOB_NAME: "yespo-token-tick",
+    YESPO_TOKEN_QUEUE_NAME: "yespo-token",
     enqueueMarketSyncTaskForShopUrl: async () => 0,
     enqueueMarketSyncTasks: async () => 0,
     enqueueProductRetryTasks,
+    enqueueYespoTokenTasks,
     registerDbCleanerCron: async () => {},
     registerMarketSyncCron: async () => {},
     registerProductRetryCron,
+    registerYespoTokenCron,
     takeMarketSyncScope,
   },
 });
@@ -162,6 +168,10 @@ mock.module("../../../app/worker/handlers/product-webhook-handler", {
 const webhookEventHandler = mock.fn(async (_data: unknown) => {});
 mock.module("../../../app/worker/handlers/webhook-event-handler", {
   namedExports: { webhookEventHandler },
+});
+const yespoTokenHandler = mock.fn(async (_data: unknown) => "sent");
+mock.module("../../../app/worker/handlers/yespo-token-handler", {
+  namedExports: { yespoTokenHandler },
 });
 
 mock.method(console, "log", () => {});
@@ -249,6 +259,91 @@ test("product retry cron: registered on start; only product-retry-tick queues th
   assert.equal(enqueueProductRetryTasks.mock.callCount(), 1);
 });
 
+/** Runs `fn` and returns what it wrote with console[method]. */
+const captureConsole = async (method: "log" | "error", fn: () => Promise<unknown>) => {
+  const lines: unknown[][] = [];
+  const spy = mock.method(console, method, (...args: unknown[]) => {
+    lines.push(args);
+  });
+  await fn();
+  spy.mock.restore();
+  mock.method(console, method, () => {});
+  return lines;
+};
+
+test("yespo token cron: registered on start; only yespo-token-tick queues the shops and logs their number", async () => {
+  assert.equal(registerYespoTokenCron.mock.callCount(), 1);
+  enqueueYespoTokenTasks.mock.resetCalls();
+  const tick = (name: string) => processors.get("cron-jobs")!({ name, data: {} });
+
+  await tick("market-sync-tick");
+  await tick("db-cleaner-tick");
+  await tick("product-retry-tick");
+  assert.equal(enqueueYespoTokenTasks.mock.callCount(), 0);
+
+  assert.deepEqual(await captureConsole("log", () => tick("yespo-token-tick")), []);
+  enqueueYespoTokenTasks.mock.mockImplementationOnce(async () => 2);
+  assert.deepEqual(await captureConsole("log", () => tick("yespo-token-tick")), [
+    ["Yespo token cron tick: enqueued 2 shop(s)"],
+  ]);
+  assert.equal(enqueueYespoTokenTasks.mock.callCount(), 2);
+});
+
+test("yespo token cron: a failed tick is logged and rethrown", async () => {
+  const failure = new Error("db down");
+  enqueueYespoTokenTasks.mock.mockImplementationOnce(async () => {
+    throw failure;
+  });
+
+  const errors = await captureConsole("error", () =>
+    assert.rejects(
+      processors.get("cron-jobs")!({ name: "yespo-token-tick", data: {} }),
+      (error) => error === failure,
+    ),
+  );
+
+  assert.deepEqual(errors, [["Yespo token cron tick failed:", "db down"]]);
+});
+
+for (const [result, logged] of [
+  ["sent", true],
+  ["refresh_failed", true],
+  ["send_failed", true],
+  ["no_session", true],
+  ["not_connected", true],
+  ["up_to_date", false],
+  ["paused", false],
+  ["same_token", false],
+] as const) {
+  test(`yespo-token job: ${result} is ${logged ? "logged" : "not logged"}`, async () => {
+    const data = { shop: "demo.myshopify.com" };
+    yespoTokenHandler.mock.mockImplementationOnce(async () => result);
+
+    const lines = await captureConsole("log", () =>
+      processors.get("yespo-token")!({ data }),
+    );
+
+    assert.deepEqual(yespoTokenHandler.mock.calls.at(-1)?.arguments, [data]);
+    assert.deepEqual(lines, logged ? [[`[yespo-token] demo.myshopify.com: ${result}`]] : []);
+  });
+}
+
+test("yespo-token job: a failure is logged as its message only and rethrown", async () => {
+  const failure = Object.assign(new Error("db down"), { accessToken: "shpat_secret" });
+  yespoTokenHandler.mock.mockImplementationOnce(async () => {
+    throw failure;
+  });
+
+  const errors = await captureConsole("error", () =>
+    assert.rejects(
+      processors.get("yespo-token")!({ data: { shop: "demo.myshopify.com" } }),
+      (error) => error === failure,
+    ),
+  );
+
+  assert.deepEqual(errors, [["[yespo-token] demo.myshopify.com failed:", "db down"]]);
+});
+
 test("MARKET_SYNC_MAX_CONCURRENT_SHOPS (10) limits only the data-sync-market worker", () => {
   assert.equal(constants.MARKET_SYNC_MAX_CONCURRENT_SHOPS, 10);
   assert.deepEqual(Object.fromEntries(concurrencies), {
@@ -260,6 +355,7 @@ test("MARKET_SYNC_MAX_CONCURRENT_SHOPS (10) limits only the data-sync-market wor
     "shop-public-key": 5,
     "token-migration": 5,
     "webhook-events": 5,
+    "yespo-token": 5,
   });
 });
 
@@ -518,6 +614,7 @@ test("SIGTERM twice: every worker closed once, exit(0) once after close resolves
     "shop-public-key",
     "token-migration",
     "webhook-events",
+    "yespo-token",
   ]);
   assert.equal(exit.mock.callCount(), 0);
 

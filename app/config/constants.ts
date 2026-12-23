@@ -127,6 +127,18 @@ export const DB_CLEANER_CRON_PATTERN = "0 0 * * *";
 /** Daily product retry of every shop with product sync — 01:00 UTC, between db-cleaner and market sync. */
 export const PRODUCT_RETRY_CRON_PATTERN = "0 1 * * *";
 
+/** Every 5 minutes: keeps the Shopify access token stored in Yespo valid. */
+export const YESPO_TOKEN_CRON_PATTERN = "*/5 * * * *";
+
+/** The cron refreshes a token with less than this left; the old one stays valid until it expires. */
+export const YESPO_TOKEN_REFRESH_BEFORE_MS = 20 * 60 * 1000;
+
+/** A shop whose token in Yespo expired longer ago than this is retried once per this interval. */
+export const YESPO_TOKEN_RETRY_PAUSE_MS = 60 * 60 * 1000;
+
+/** A failed shop is reported to the Yespo log at most once per this interval. */
+export const YESPO_TOKEN_LOG_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
 /** Failed sends (Yespo rejections) after which product retry stops sending a variant. */
 export const PRODUCT_SYNC_MAX_RETRIES = 3;
 
