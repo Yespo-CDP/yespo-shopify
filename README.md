@@ -955,6 +955,32 @@ The key is used for:
 
 Full API documentation: https://docs.yespo.io/docs/integration-with-api
 
+### Shopify access token in Yespo
+
+Yespo keeps the shop's Shopify offline access token, which lives for about an hour. A BullMQ repeatable job (`cron-jobs` → `yespo-token-tick`, `YESPO_TOKEN_CRON_PATTERN = "*/5 * * * *"`, every 5 minutes) keeps it valid for every shop with `active = true` and a connected Yespo key, even if all syncs are off. The scheduler is registered on worker startup via `registerYespoTokenCron()`. Requires the `worker` process and Redis.
+
+- Each tick queues the shops that need an action, one job per shop, in the `yespo-token` queue (5 shops at a time): less than 20 minutes left (`YESPO_TOKEN_REFRESH_BEFORE_MS`), or `Session.expires` differs from `Shop.yespoTokenExpires`, the expiry of the last token Yespo accepted.
+- The job refreshes the token when less than 20 minutes are left, sends it with `POST /shopify/token` and saves `Shop.yespoTokenExpires`. The old token stays valid until it expires.
+- A failed shop is tried again on the next tick. Once Yespo has had no valid token for more than an hour, the shop is tried once per hour (`YESPO_TOKEN_RETRY_PAUSE_MS`). The failure is reported to the Yespo log at most once per day, without the token.
+- If the refresh token has expired too, the shop is skipped until the merchant opens the app: Shopify then issues a new pair, and the next tick sends the token.
+- Check it: `heroku logs --tail -a <app> --dyno worker`, lines `Yespo token cron tick: enqueued N shop(s)` and `[yespo-token] <shop>: <result>`:
+
+| Result | Meaning |
+|---|---|
+| `sent` | Yespo accepted the token |
+| `refresh_failed` | The token has expired and Shopify did not refresh it |
+| `send_failed` | Yespo did not accept the token |
+| `no_session` | No offline session, or its token does not expire |
+| `not_connected` | The shop was disconnected or uninstalled meanwhile |
+| `up_to_date`, `paused` | Nothing was sent; not logged |
+| `same_token` | Shopify returned the same token and Yespo already has it; only the warning `Shopify returned the same access token` is logged |
+
+To turn it off, first roll back the code (a worker with this code registers the schedule on every start), then remove the schedule from Redis on a dyno (`heroku run`):
+
+```shell
+npx tsx -e 'import("./app/services/queue").then(async ({ CronQueue }) => { console.log(await CronQueue.removeJobScheduler("yespo-token-tick")); process.exit(0); })'
+```
+
 
 ## Quick start
 
@@ -1101,7 +1127,7 @@ npm run dev
 ```
 
 #### Run the worker
-Webhooks for customers, orders, carts and products, data sync, market sync and the daily cron jobs are processed by a separate BullMQ worker process. Without it these jobs stay in Redis. Run it in a second terminal (needs `DATABASE_URL` and `REDIS_URL`):
+Webhooks for customers, orders, carts and products, data sync, market sync and the cron jobs are processed by a separate BullMQ worker process. Without it these jobs stay in Redis. Run it in a second terminal (needs `DATABASE_URL` and `REDIS_URL`):
 ```shell
 npm run worker
 ```

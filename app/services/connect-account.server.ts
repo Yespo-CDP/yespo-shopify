@@ -63,7 +63,12 @@ export const connectAccountService = async ({
   }
   const logDomain = shop?.domain || session.shop;
   const accountInfo = await getAccountInfo({ apiKey, domain: logDomain });
-  await shopRepository.updateShop(session.shop, { apiKey, orgId: accountInfo.orgId });
+  // `yespoTokenExpires` is cleared so that the token cron sends the access token to the new account.
+  await shopRepository.updateShop(session.shop, {
+    apiKey,
+    orgId: accountInfo.orgId,
+    yespoTokenExpires: null,
+  });
   shop = await shopRepository.getShop(session.shop);
   if (shop?.shopId) {
     await deleteMetafields({
