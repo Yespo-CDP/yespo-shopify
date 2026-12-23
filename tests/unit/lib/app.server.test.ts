@@ -8,6 +8,8 @@ const state = { apiKey: API_KEY as string | null };
 const connectAccountService = mock.fn<
   (args: { apiKey: string }) => Promise<void>
 >(async () => {});
+/** What a connection writes to the shop and sends to Yespo, in order. */
+const calls: unknown[] = [];
 
 const named = (path: string, names: string[]) =>
   mock.module(`../../../app/${path}`, {
@@ -38,7 +40,10 @@ mock.module("../../../app/repositories/repositories.server", {
   namedExports: {
     shopRepository: {
       getShop: async () => ({ apiKey: state.apiKey, shopUrl: "demo" }),
-      updateShop: noop,
+      updateShop: async (_shopUrl: string, data: object) => {
+        calls.push(data);
+        return {};
+      },
     },
     customerSyncLogRepository: { getCustomerSyncLogByShop: noop },
     orderSyncLogRepository: { getOrderSyncLogByShop: noop },
@@ -66,7 +71,13 @@ named("services/connect-webpush-script.server", ["connectWebPushScriptService"])
 named("services/toggle-web-tracking.server", ["toggleWebTrackingServer"]);
 named("services/get-product-variant-sync-log.server", ["getProductVariantSyncLogView"]);
 named("services/queue", ["enqueueDataSyncTasks", "enqueueMarketSyncTaskForShopUrl"]);
-named("services/send-access-token.server", ["sendAccessTokenService"]);
+mock.module("../../../app/services/send-access-token.server", {
+  namedExports: {
+    sendAccessTokenService: async () => {
+      calls.push("token sent");
+    },
+  },
+});
 named("services/delete-access-token.server", ["deleteAccessTokenService"]);
 named("services/enable-product-sync-for-rollout.server", ["enableProductSyncForRollout"]);
 named("services/ensure-web-push-multi-domain.server", ["ensureWebPushMultiDomain"]);
@@ -89,6 +100,7 @@ const connectedKeys = () =>
 
 beforeEach(() => {
   state.apiKey = API_KEY;
+  calls.length = 0;
   connectAccountService.mock.resetCalls();
   connectAccountService.mock.mockImplementation(async () => {});
 });
@@ -135,6 +147,15 @@ test("a new key is connected without the surrounding spaces", async () => {
 
   assert.deepEqual(connectedKeys(), ["NEWKEY"]);
   assert.equal(result.success.apiKey, true);
+});
+
+test("the saved token expiry is cleared after the token is sent on connection", async () => {
+  await connect("NEWKEY");
+
+  assert.deepEqual(calls.slice(-2), [
+    "token sent",
+    { yespoTokenExpires: null },
+  ]);
 });
 
 test("asterisks without a stored key and an edited mask are checked by Yespo", async () => {

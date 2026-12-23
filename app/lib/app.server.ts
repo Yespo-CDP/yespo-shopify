@@ -292,6 +292,10 @@ export const actionHandler = async ({ request }: ActionFunctionArgs) => {
           logDomain: shop.domain || session.shop,
           accessToken: session.accessToken,
         });
+        // The token cron may have sent a newer token meanwhile: let the next tick send the current one.
+        await shopRepository.updateShop(session.shop, {
+          yespoTokenExpires: null,
+        });
       }
     } catch (error: any) {
       errors.apiKey = t([
