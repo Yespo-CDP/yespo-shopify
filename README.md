@@ -963,6 +963,7 @@ Yespo keeps the shop's Shopify offline access token, which lives for about an ho
 - Each tick queues the shops that need an action, one job per shop, in the `yespo-token` queue (5 shops at a time): less than 20 minutes left (`YESPO_TOKEN_REFRESH_BEFORE_MS`), or `Session.expires` differs from `Shop.yespoTokenExpires`, the expiry of the last token Yespo accepted.
 - The job refreshes the token when less than 20 minutes are left, sends it with `POST /shopify/token` and saves `Shop.yespoTokenExpires`. The old token stays valid until it expires.
 - A failed shop is tried again on the next tick. Once Yespo has had no valid token for more than an hour, the shop is tried once per hour (`YESPO_TOKEN_RETRY_PAUSE_MS`). The failure is reported to the Yespo log at most once per day, without the token.
+- Every token Yespo accepts from the cron is reported to the Yespo log as `CUSTOM_LOG_SEND_ACCESS_TOKEN_SUCCESS` (`INFO`, with its expiry, without the token).
 - If the refresh token has expired too, the shop is skipped until the merchant opens the app: Shopify then issues a new pair, and the next tick sends the token.
 - Check it: `heroku logs --tail -a <app> --dyno worker`, lines `Yespo token cron tick: enqueued N shop(s)` and `[yespo-token] <shop>: <result>`:
 

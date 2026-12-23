@@ -158,6 +158,7 @@ const runTicks = async (minutes: number) => {
   return results;
 };
 const sentTokens = () => sent.map((args) => args.accessToken);
+const errorEvents = () => logEvents.filter((event) => event.logLevel === "ERROR");
 const pauses = () => redisCalls.filter(([, key]) => String(key).includes(":pause:"));
 const update = (data: Partial<ShopRow>) => {
   shop = { ...shop!, ...data, updatedAt: new Date() };
@@ -244,6 +245,16 @@ test("sent: a fresh token Yespo does not have is sent without a refresh and its 
   assert.deepEqual(sent, [{ apiKey: "key", domain: SHOP, accessToken: "shpat_1" }]);
   assert.deepEqual(shop!.yespoTokenExpires, session!.expires);
   assert.equal(await run(), "up_to_date");
+  // Reported once, only for the run that sent the token.
+  assert.deepEqual(logEvents, [
+    {
+      orgId: 5,
+      errorMessage: "",
+      data: { domain: DOMAIN, yespoTokenExpires: session!.expires },
+      message: "CUSTOM_LOG_SEND_ACCESS_TOKEN_SUCCESS",
+      logLevel: "INFO",
+    },
+  ]);
 });
 
 test("sent: with less than 20 minutes left the token is refreshed and the new one is sent", async () => {
@@ -269,7 +280,7 @@ test("a whole day without failures: Yespo always has a valid token", async () =>
     assert.equal(sent.at(-1)?.accessToken ?? "shpat_1", session!.accessToken);
     advance(5);
   }
-  assert.deepEqual(logEvents, []);
+  assert.deepEqual(errorEvents(), []);
 });
 
 test("same_token: a token Yespo already has is not sent again, twice in a row; the next new one is sent", async () => {
@@ -324,7 +335,7 @@ test("the refresh failed, the token is still valid: sent only if Yespo does not 
   update({ yespoTokenExpires: null });
   assert.equal(await run(), "sent");
   assert.deepEqual(sentTokens(), ["shpat_1"]);
-  assert.deepEqual(logEvents, []);
+  assert.deepEqual(errorEvents(), []);
   assert.deepEqual(pauses(), []);
 });
 
@@ -341,7 +352,7 @@ test("refresh_failed: an expired token is not sent; tried every tick for an hour
   ]);
   assert.deepEqual(Object.keys(results).sort(), ["paused", "refresh_failed", "up_to_date"]);
   assert.deepEqual(
-    logEvents,
+    errorEvents(),
     Array.from({ length: 2 }, () => ({
       orgId: 5,
       errorMessage: "Access token in Yespo is not updated: Shopify did not refresh it",
@@ -376,7 +387,7 @@ test("send_failed: not reported while the old token in Yespo is valid; the refre
   assert.ok(sentTokens().every((token) => token !== "shpat_1"));
   assert.deepEqual(shop!.yespoTokenExpires, oldExpires);
   assert.deepEqual(
-    logEvents.map((event) => event.errorMessage),
+    errorEvents().map((event) => event.errorMessage),
     ["Access token in Yespo is not updated: Yespo did not accept it"],
   );
 
@@ -392,7 +403,7 @@ test("send_failed while the old token in Yespo is valid: neither a report nor a 
 
   assert.equal(await run(), "send_failed");
   assert.deepEqual(redisCalls, []);
-  assert.deepEqual(logEvents, []);
+  assert.deepEqual(errorEvents(), []);
 });
 
 /** Yespo has had no valid token for over an hour and the last try failed. */

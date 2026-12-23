@@ -160,5 +160,15 @@ export async function yespoTokenHandler({
     shop.updatedAt,
     session.expires,
   );
+  await sendLogEvent({
+    orgId: shop.orgId,
+    errorMessage: "",
+    data: {
+      domain: shop.domain || shop.shopUrl,
+      yespoTokenExpires: session.expires,
+    },
+    message: EVENT_MESSAGES.CUSTOM_LOG_SEND_ACCESS_TOKEN_SUCCESS,
+    logLevel: "INFO",
+  });
   return "sent";
 }
