@@ -32,6 +32,10 @@ const HOST_URL =
  * - Registers webhooks
  * - Saves the shop's key for signing event data (a failure is only logged)
  *
+ * This is installation code: it almost never runs for shops that are already
+ * connected. Make a change they need too with a separate script (like
+ * `seed:shop-keys`) or when the Yespo key is connected.
+ *
  * @function afterAuth
  * @param {Object} params - Parameters object
  * @param {Session} params.session - Shopify session object
