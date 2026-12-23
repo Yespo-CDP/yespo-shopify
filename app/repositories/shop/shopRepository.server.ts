@@ -91,4 +91,19 @@ export default interface ShopRepository {
    * an API key. Used by the daily product retry cron to enqueue a job per shop.
    */
   getShopsForProductRetry(): Promise<{ id: number; shopUrl: string }[]>;
+
+  /** Active shops connected to Yespo, for the token cron. Without the API key. */
+  getShopsForYespoToken(): Promise<
+    { id: number; shopUrl: string; yespoTokenExpires: Date | null }[]
+  >;
+
+  /**
+   * Saves the expiry of the token Yespo accepted, unless the shop row changed after
+   * `updatedAt` (reconnected, disconnected or uninstalled meanwhile).
+   */
+  saveYespoTokenExpires(
+    shopId: number,
+    updatedAt: Date | null,
+    expires: Date,
+  ): Promise<void>;
 }
