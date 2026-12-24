@@ -45,6 +45,8 @@ model Shop {
   apiKeyIv                    String?
   apiKeyAuthTag               String?
   publicApiKey                String?
+  /// `Session.expires` of the last access token Yespo accepted; null: not sent by the cron yet.
+  yespoTokenExpires           DateTime?
   orgId                       Int?
   siteId                      String?
   defaultCurrency             String?

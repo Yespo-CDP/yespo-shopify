@@ -70,6 +70,11 @@ mock.module("../../../app/config/redis", {
     },
   },
 });
+let sessions: { id: string; expires: Date | null; refreshTokenExpires: Date | null }[] = [];
+const findSessions = mock.fn(async (_args: unknown) => sessions);
+mock.module("../../../app/db.server", {
+  defaultExport: { session: { findMany: findSessions } },
+});
 mock.module("../../../app/repositories/repositories.server", {
   namedExports: {
     shopRepository: {
@@ -78,6 +83,7 @@ mock.module("../../../app/repositories/repositories.server", {
       getShop: async () => shop,
       getShopUrlsWithoutPublicApiKey: async () => shops,
       getShopsForProductRetry: async () => shops,
+      getShopsForYespoToken: async () => shops,
     },
     customerSyncLogRepository: {},
     orderSyncLogRepository: {},
@@ -93,7 +99,9 @@ const {
   enqueueShopPublicKeys,
   enqueueTokenMigration,
   enqueueWebhookEvent,
+  enqueueYespoTokenTasks,
   registerProductRetryCron,
+  registerYespoTokenCron,
   takeMarketSyncScope,
 } = await import("../../../app/services/queue");
 
@@ -465,5 +473,128 @@ test("product retry cron tick: no shops, nothing added", async () => {
   shops = [];
 
   assert.equal(await enqueueProductRetryTasks(), 0);
+  assert.equal(addBulkCalls, 0);
+});
+
+test("yespo token cron: scheduler every 5 minutes in the cron queue, completed ticks are not kept", async () => {
+  schedulers.length = 0;
+
+  await registerYespoTokenCron();
+
+  assert.deepEqual(schedulers, [
+    [
+      "cron-jobs",
+      "yespo-token-tick",
+      { pattern: "*/5 * * * *" },
+      {
+        name: "yespo-token-tick",
+        data: {},
+        opts: { removeOnComplete: true, removeOnFail: 500 },
+      },
+    ],
+  ]);
+});
+
+const NOW = Date.parse("2026-01-01T00:00:00Z");
+const MINUTE = 60 * 1000;
+const minutesFromNow = (minutes: number) => new Date(NOW + minutes * MINUTE);
+const tokenShop = (id: number, yespoTokenExpires: Date | null) => ({
+  id,
+  shopUrl: `shop-${id}.myshopify.com`,
+  yespoTokenExpires,
+});
+const offlineSession = (
+  id: number,
+  expires: Date | null,
+  refreshTokenExpires: Date | null = minutesFromNow(60 * 24),
+) => ({ id: `offline_shop-${id}.myshopify.com`, expires, refreshTokenExpires });
+
+test("yespo token cron tick: one request, a job per shop id with only the shop in the data", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  findSessions.mock.resetCalls();
+  shops = [tokenShop(1, null), tokenShop(2, null)];
+  // A token here would mean the select is ignored; it must not reach the job anyway.
+  sessions = [1, 2].map((id) => ({
+    ...offlineSession(id, minutesFromNow(60)),
+    accessToken: "shpat_secret",
+    refreshToken: "shprt_secret",
+  }));
+
+  assert.equal(await enqueueYespoTokenTasks(), 2);
+
+  assert.deepEqual(
+    findSessions.mock.calls.map((call) => call.arguments),
+    [
+      [
+        {
+          where: {
+            id: { in: ["offline_shop-1.myshopify.com", "offline_shop-2.myshopify.com"] },
+          },
+          select: { id: true, expires: true, refreshTokenExpires: true },
+        },
+      ],
+    ],
+  );
+  assert.equal(addBulkCalls, 1);
+  assert.deepEqual(
+    added,
+    [1, 2].map((id) => ({
+      queue: "yespo-token",
+      name: "yespo-token",
+      data: { shop: `shop-${id}.myshopify.com` },
+      opts: {
+        jobId: `yespo-token-${id}`,
+        attempts: 1,
+        removeOnComplete: true,
+        removeOnFail: true,
+      },
+    })),
+  );
+});
+
+// Minutes from now: when the stored token expires, the one Yespo has, the refresh token.
+for (const [label, expires, sent, refreshExpires, expected] of [
+  ["fresh and already sent", 60, 60, 1000, 0],
+  ["exactly 20 minutes left, already sent", 20, 20, 1000, 0],
+  ["less than 20 minutes left, already sent", 19, 19, 1000, 1],
+  ["fresh, never sent", 60, null, 1000, 1],
+  ["fresh, Yespo has another one", 60, 10, 1000, 1],
+  ["expired, the refresh token is alive", -10, -10, 1000, 1],
+  ["expired, the refresh token has no expiry", -10, -10, null, 1],
+  ["expired, the refresh token expired too", -10, -10, -5, 0],
+  ["expired, the refresh token expired too, never sent", -10, null, -5, 0],
+  ["still valid, the refresh token expired, never sent", 10, null, -5, 1],
+  ["non-expiring", null, null, null, 0],
+] as [string, number | null, number | null, number | null, number][]) {
+  test(`yespo token cron tick: token ${label} -> ${expected ? "enqueued" : "skipped"}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: NOW });
+    const at = (minutes: number | null) =>
+      minutes === null ? null : minutesFromNow(minutes);
+    shops = [tokenShop(1, at(sent))];
+    sessions = [offlineSession(1, at(expires), at(refreshExpires))];
+
+    assert.equal(await enqueueYespoTokenTasks(), expected);
+    assert.equal(added.length, expected);
+  });
+}
+
+test("yespo token cron tick: a shop without a session does not stop the others", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  shops = [tokenShop(1, null), tokenShop(2, null)];
+  sessions = [offlineSession(2, minutesFromNow(60))];
+
+  assert.equal(await enqueueYespoTokenTasks(), 1);
+  assert.deepEqual(
+    added.map((job) => job.data.shop),
+    ["shop-2.myshopify.com"],
+  );
+});
+
+test("yespo token cron tick: no connected shops, nothing read or added", async () => {
+  findSessions.mock.resetCalls();
+  shops = [];
+
+  assert.equal(await enqueueYespoTokenTasks(), 0);
+  assert.equal(findSessions.mock.callCount(), 0);
   assert.equal(addBulkCalls, 0);
 });

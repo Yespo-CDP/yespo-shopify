@@ -203,4 +203,28 @@ export default class ShopRepositoryImpl implements IShopRepository {
       select: { id: true, shopUrl: true },
     });
   }
+
+  async getShopsForYespoToken(): Promise<
+    { id: number; shopUrl: string; yespoTokenExpires: Date | null }[]
+  > {
+    return this.database.shop.findMany({
+      where: {
+        active: true,
+        // Disconnecting the account stores an empty key.
+        AND: [{ apiKey: { not: null } }, { apiKey: { not: "" } }],
+      },
+      select: { id: true, shopUrl: true, yespoTokenExpires: true },
+    });
+  }
+
+  async saveYespoTokenExpires(
+    shopId: number,
+    updatedAt: Date | null,
+    expires: Date,
+  ): Promise<void> {
+    await this.database.shop.updateMany({
+      where: { id: shopId, updatedAt },
+      data: { yespoTokenExpires: expires },
+    });
+  }
 }

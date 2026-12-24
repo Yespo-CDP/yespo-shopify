@@ -89,7 +89,7 @@ test("a stale stored domain is refreshed from Shopify before the first event", a
   assert.deepEqual(argsOf("getShopByDomain"), [[DOMAIN]]);
   assert.deepEqual(argsOf("updateShop"), [
     [SHOP, { domain: DOMAIN }],
-    [SHOP, { apiKey: API_KEY, orgId: 5 }],
+    [SHOP, { apiKey: API_KEY, orgId: 5, yespoTokenExpires: null }],
   ]);
   assert.deepEqual(argsOf("getAccountInfo"), [[{ apiKey: API_KEY, domain: DOMAIN }]]);
   assert.equal(logEvent().message, "ADD_API_KEY_SUCCESS");
@@ -129,7 +129,9 @@ test("without a domain from Shopify the stored one is used and the key is still 
 
     assert.equal(argsOf("getShopByDomain").length, 0);
     assert.deepEqual(domainWrites(), []);
-    assert.deepEqual(argsOf("updateShop"), [[SHOP, { apiKey: API_KEY, orgId: 5 }]]);
+    assert.deepEqual(argsOf("updateShop"), [
+      [SHOP, { apiKey: API_KEY, orgId: 5, yespoTokenExpires: null }],
+    ]);
     assert.deepEqual(argsOf("getAccountInfo"), [
       [{ apiKey: API_KEY, domain: "stored.example" }],
     ]);

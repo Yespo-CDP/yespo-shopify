@@ -1,6 +1,7 @@
 import { Queue } from "bullmq";
 
 import { bullmqConnection, redisConnection } from "~/config/redis";
+import db from "~/db.server";
 import {
   DB_CLEANER_CRON_PATTERN,
   MARKET_SYNC_CRON_PATTERN,
@@ -10,6 +11,8 @@ import {
   PRODUCT_RETRY_DEFAULT_DELAY_MS,
   PRODUCT_WEBHOOK_DEBOUNCE_MS,
   PRODUCT_WEBHOOK_JOB_ATTEMPTS,
+  YESPO_TOKEN_CRON_PATTERN,
+  YESPO_TOKEN_REFRESH_BEFORE_MS,
 } from "~/config/constants";
 import {
   customerSyncLogRepository,
@@ -177,9 +180,91 @@ export async function enqueueWebhookEvent(
   });
 }
 
+export const YESPO_TOKEN_QUEUE_NAME = "yespo-token";
+export const YESPO_TOKEN_JOB_NAME = "yespo-token";
+
+export const YespoTokenQueue = createQueue(YESPO_TOKEN_QUEUE_NAME);
+
+/** Keeps the Shopify access token of one shop valid in Yespo. */
+export interface YespoTokenJobData {
+  /** shopUrl (xxx.myshopify.com). */
+  shop: string;
+}
+
+/** Whether the token in Yespo is due for a refresh or differs from the stored session. */
+function needsYespoToken(
+  session:
+    | { expires: Date | null; refreshTokenExpires: Date | null }
+    | undefined,
+  yespoTokenExpires: Date | null,
+  now: number,
+): boolean {
+  if (!session?.expires) return false; // no session, or a non-expiring token (migrated separately)
+  const expired = session.expires.getTime() <= now;
+  // Only the merchant opening the app can bring this shop back.
+  if (
+    expired &&
+    session.refreshTokenExpires &&
+    session.refreshTokenExpires.getTime() <= now
+  ) {
+    return false;
+  }
+  return (
+    session.expires.getTime() - now < YESPO_TOKEN_REFRESH_BEFORE_MS ||
+    session.expires.getTime() !== yespoTokenExpires?.getTime()
+  );
+}
+
+/**
+ * Cron entrypoint: queues a job for every connected shop whose token in Yespo
+ * has to be refreshed or sent, in one Redis request. One job per shop: while one
+ * is pending or running, adding another does nothing. A finished or failed job is
+ * removed, so the next tick queues the shop again. Tokens are not read here.
+ *
+ * @returns The number of shops, queued or kept.
+ */
+export async function enqueueYespoTokenTasks(): Promise<number> {
+  const shops = await shopRepository.getShopsForYespoToken();
+  if (!shops.length) return 0;
+
+  const sessions = await db.session.findMany({
+    where: { id: { in: shops.map((shop) => `offline_${shop.shopUrl}`) } },
+    select: { id: true, expires: true, refreshTokenExpires: true },
+  });
+  const sessionsById = new Map(
+    sessions.map((session) => [session.id, session]),
+  );
+  const now = Date.now();
+  const dueShops = shops.filter((shop) =>
+    needsYespoToken(
+      sessionsById.get(`offline_${shop.shopUrl}`),
+      shop.yespoTokenExpires,
+      now,
+    ),
+  );
+
+  if (dueShops.length) {
+    await YespoTokenQueue.addBulk(
+      dueShops.map((shop) => ({
+        name: YESPO_TOKEN_JOB_NAME,
+        data: { shop: shop.shopUrl } satisfies YespoTokenJobData,
+        opts: {
+          jobId: `yespo-token-${shop.id}`,
+          attempts: 1,
+          removeOnComplete: true,
+          removeOnFail: true,
+        },
+      })),
+    );
+  }
+
+  return dueShops.length;
+}
+
 export const MARKET_SYNC_CRON_JOB_NAME = "market-sync-tick";
 export const DB_CLEANER_CRON_JOB_NAME = "db-cleaner-tick";
 export const PRODUCT_RETRY_CRON_JOB_NAME = "product-retry-tick";
+export const YESPO_TOKEN_CRON_JOB_NAME = "yespo-token-tick";
 export const TOKEN_MIGRATION_JOB_NAME = "migrate-token";
 export const SHOP_PUBLIC_KEY_JOB_NAME = "create-public-key";
 
@@ -294,6 +379,27 @@ export async function registerProductRetryCron(): Promise<void> {
       data: {},
       opts: {
         removeOnComplete: 100,
+        removeOnFail: 500,
+      },
+    },
+  );
+}
+
+/**
+ * Registers the Yespo token scheduler (every 5 minutes) in Redis. Safe to call
+ * on every worker startup — BullMQ upserts the scheduler by id. Completed ticks
+ * are not kept: `removeOnComplete` limits count the whole queue, so 288 ticks a
+ * day would push out the history of the daily crons.
+ */
+export async function registerYespoTokenCron(): Promise<void> {
+  await CronQueue.upsertJobScheduler(
+    YESPO_TOKEN_CRON_JOB_NAME,
+    { pattern: YESPO_TOKEN_CRON_PATTERN },
+    {
+      name: YESPO_TOKEN_CRON_JOB_NAME,
+      data: {},
+      opts: {
+        removeOnComplete: true,
         removeOnFail: 500,
       },
     },

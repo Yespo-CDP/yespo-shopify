@@ -138,3 +138,33 @@ test("getShopsForProductRetry: active shops with product sync and a key, only id
   });
   assert.deepEqual(shops, rows);
 });
+
+test("getShopsForYespoToken: active shops with a non-empty key, without the key", async () => {
+  const rows = [{ id: 1, shopUrl: "a.myshopify.com", yespoTokenExpires: null }];
+  const { repository, shop } = createRepository(rows);
+
+  const shops = await repository.getShopsForYespoToken();
+
+  assert.deepEqual(shop.findMany.mock.calls[0].arguments[0], {
+    where: { active: true, AND: [{ apiKey: { not: null } }, { apiKey: { not: "" } }] },
+    select: { id: true, shopUrl: true, yespoTokenExpires: true },
+  });
+  assert.deepEqual(shops, rows);
+});
+
+for (const updatedAt of [new Date("2026-01-01T00:00:00Z"), null]) {
+  test(`saveYespoTokenExpires: only while updatedAt is still ${updatedAt?.toISOString() ?? null}`, async () => {
+    const updateMany = mock.fn(async (_args: unknown) => ({ count: 0 }));
+    const repository = new ShopRepositoryImpl({
+      shop: { updateMany },
+    } as unknown as PrismaClient);
+    const expires = new Date("2026-01-01T01:00:00Z");
+
+    await repository.saveYespoTokenExpires(1, updatedAt, expires);
+
+    assert.deepEqual(
+      updateMany.mock.calls.map((call) => call.arguments),
+      [[{ where: { id: 1, updatedAt }, data: { yespoTokenExpires: expires } }]],
+    );
+  });
+}

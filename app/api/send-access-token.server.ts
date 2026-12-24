@@ -15,7 +15,7 @@ import {EVENT_MESSAGES} from "~/config/constants";
  * @param {string} params.apiKey - The API key used to generate the authorization header.
  * @param {string} params.domain - The Shopify store domain associated with the access token.
  * @param {string} params.accessToken - The Shopify access token to send to the API.
- * @returns {Promise<void>} Resolves when the access token is successfully sent.
+ * @returns {Promise<boolean>} True when the access token was sent, false when the request failed.
  * @throws {Error} Logs an error if the request fails.
  *
  * @example
@@ -38,7 +38,7 @@ export const sendAccessToken = async ({
   accessToken: string;
   orgId?: number | null;
   logDomain?: string;
-}): Promise<void> => {
+}): Promise<boolean> => {
   const url = `${process.env.API_URL}/shopify/token`;
   const authHeader = getAuthHeader(apiKey);
   const requestBody = { domain, accessToken }
@@ -52,6 +52,7 @@ export const sendAccessToken = async ({
   };
   try {
     await fetchWithErrorHandling(url, options);
+    return true;
   } catch (error: any) {
     console.error("Error sending access token:", error);
     await sendLogEvent({
@@ -66,5 +67,6 @@ export const sendAccessToken = async ({
       message: EVENT_MESSAGES.CUSTOM_LOG_SEND_ACCESS_TOKEN_ERROR,
       logLevel: 'ERROR'
     })
+    return false;
   }
 }
